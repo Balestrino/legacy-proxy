@@ -65,6 +65,11 @@ export function loadConfig(): AppConfig {
     providers = JSON.parse(fs.readFileSync(providersFile, "utf8"));
   }
 
+  if (process.env.PILOT_MODE === "1") {
+    for (const [name, provider] of Object.entries(providers)) {
+      if (!provider.imap.secure || (!provider.smtp.secure && !provider.smtp.starttls) || provider.carddav != null || provider.sieve != null) throw new Error("Pilot provider " + name + " must use TLS with CardDAV and Sieve disabled");
+    }
+  }
   return {
     port: Number(process.env.PORT ?? 8080),
     publicUrl: process.env.PUBLIC_URL ?? `http://localhost:${process.env.PORT ?? 8080}`,

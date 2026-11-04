@@ -32,7 +32,7 @@ describe("Email/query filter compiler", () => {
         operator: "AND",
         conditions: [{ from: "alice@example.com" }, { hasKeyword: "$flagged" }],
       }),
-    ).toEqual({ from: "alice@example.com", keyword: "\\Flagged" });
+    ).toEqual({ from: "alice@example.com", flagged: true });
   });
   it("compiles OR", () => {
     const r = compileFilter({
@@ -41,8 +41,8 @@ describe("Email/query filter compiler", () => {
     }) as { or: unknown[] };
     expect(r.or).toHaveLength(2);
   });
-  it("rejects hasAttachment when backend lacks support", () => {
-    expect(() => compileFilter({ hasAttachment: true })).toThrow(UnsupportedFilter);
+  it("leaves generic attachment filtering to the bodyStructure post-filter", () => {
+    expect(compileFilter({ hasAttachment: true })).toEqual({});
   });
   it("routes Gmail text through X-GM-RAW", () => {
     expect(compileFilter({ text: "tax 2024" }, { dialect: "gmail" })).toEqual({

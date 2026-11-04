@@ -388,6 +388,7 @@ export class CardDavClient {
     headers: Record<string, string> = {},
   ): Promise<Response> {
     const url = absolutise(this.origin, path);
+    if (new URL(url).origin !== new URL(this.origin).origin) throw new Error("Cross-origin CardDAV URL rejected");
     // Any write invalidates the cached book list before it is issued: a PUT or
     // DELETE moves the collection's ctag (and so its JMAP state), and MKCOL /
     // PROPPATCH change the set itself. Dropping it up front rather than after
@@ -395,6 +396,7 @@ export class CardDavClient {
     if (!READ_METHODS.has(method.toUpperCase())) bookListCache.delete(this.cacheKey);
     const res = await fetch(url, {
       method,
+      redirect: "error",
       headers: { Authorization: this.authHeader, ...headers },
       ...(body === null ? {} : { body }),
     });
@@ -405,6 +407,7 @@ export class CardDavClient {
   private async followToCollection(path: string): Promise<string> {
     let url = absolutise(this.origin, path);
     for (let i = 0; i < 4; i++) {
+      if (new URL(url).origin !== new URL(this.origin).origin) throw new Error("Cross-origin CardDAV redirect rejected");
       const res = await fetch(url, {
         method: "PROPFIND",
         headers: { Authorization: this.authHeader, Depth: "0", "Content-Type": "application/xml" },

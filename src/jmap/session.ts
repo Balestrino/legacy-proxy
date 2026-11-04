@@ -46,6 +46,12 @@ export function buildSession(cfg: AppConfig, account: AccountRow, provider?: Pro
   };
   if (hasContacts) capabilities[CONTACTS_CAPABILITY] = contactsCapabilityProps();
 
+  if (process.env.PILOT_MODE === "1") {
+    for (const caps of [capabilities, accountCaps, primaryAccounts]) {
+      delete caps[VACATION_CAPABILITY];
+      delete caps[SIEVE_CAPABILITY];
+    }
+  }
   return {
     capabilities,
     accounts: {

@@ -5,6 +5,7 @@ import cors from "@fastify/cors";
 import compress from "@fastify/compress";
 import { loadConfig } from "./util/config.js";
 import { log } from "./util/log.js";
+import { pilotEnabled, pilotAllowsImap, installPilotGuards, AuthFailures } from "./util/pilot.js";
 import { corsOptions } from "./util/cors.js";
 import { Store } from "./state/store.js";
 import { ImapPool } from "./imap/pool.js";
@@ -63,6 +64,7 @@ const app = Fastify({
   routerOptions: { maxParamLength: 1024 },
 });
 
+installPilotGuards(app, cfg);
 await app.register(cors, corsOptions);
 // JMAP responses with bodyValues are large, highly compressible JSON —
 // hundreds of KB shrink to tens. The SSE route is unaffected: it writes to
@@ -394,6 +396,11 @@ app.post<{ Params: { accountId: string } }>(
       return reply.code(413).send({ type: "tooLarge" });
     }
     const blobId = "U" + crypto.randomUUID().replace(/-/g, "");
+    if (pilotEnabled()) {
+      store.pruneUploads(UPLOAD_RETENTION_MS);
+      const usage = store.prep("SELECT COALESCE(SUM(size),0) AS total, COALESCE(SUM(CASE WHEN account_id = ? THEN size ELSE 0 END),0) AS own FROM upload").get(account.id) as { total: number; own: number };
+      if (usage.total + body.length > 512_000_000 || usage.own + body.length > 100_000_000) return reply.code(413).send({ type: "overQuota" });
+    }
     store.putUpload({ id: blobId, accountId: account.id, ctype, body });
     // Opportunistic GC: cheap when the upload table is small, no-op when empty.
     store.pruneUploads(UPLOAD_RETENTION_MS);
@@ -431,7 +438,8 @@ app.get<{ Querystring: { types?: string; closeafter?: string; ping?: string } }>
 // Cache of validated Basic-auth credentials → account. Keyed by sha256 of the
 // raw header so we never log or persist plaintext. TTL keeps memory bounded.
 const basicAuthCache = new Map<string, { accountId: number; expires: number }>();
-const BASIC_TTL_MS = 5 * 60_000;
+const BASIC_TTL_MS = pilotEnabled() ? 60_000 : 5 * 60_000;
+const authFailures = new AuthFailures();
 
 async function authn(req: {
   headers: Record<string, string | string[] | undefined>;
@@ -440,6 +448,7 @@ async function authn(req: {
   if (typeof h !== "string") return null;
 
   if (h.startsWith("Bearer ")) {
+    if (pilotEnabled()) return null;
     const token = h.slice("Bearer ".length).trim();
     const sess = verifySession(cfg.sessionHmacKey, token);
     if (!sess) return null;
@@ -458,14 +467,18 @@ async function authn(req: {
     const username = decoded.slice(0, colon);
     const password = decoded.slice(colon + 1);
 
+    if (!pilotAllowsImap(username)) return null;
     const providerName = resolveProviderName(cfg, { username });
     const provider = resolveProvider(cfg, providerName);
     const creds: Credentials = { mech: "PLAIN", username, password };
 
+    if (pilotEnabled() && !authFailures.begin(username.toLowerCase())) return null;
     let probe;
     try {
       probe = await openImap({ provider, creds });
+      if (pilotEnabled()) authFailures.finish(username.toLowerCase(), true);
     } catch (e) {
+      if (pilotEnabled()) authFailures.finish(username.toLowerCase(), false);
       log.warn({ err: (e as Error).message, provider: providerName, username }, "basic-auth IMAP probe failed");
       return null;
     }
@@ -480,6 +493,7 @@ async function authn(req: {
     // Keep the validated connection: the JMAP request this auth is for will
     // need one immediately.
     pool.adopt(account, probe);
+    for (const [key, value] of basicAuthCache) if (value.expires <= Date.now() || value.accountId === account.id) basicAuthCache.delete(key);
     basicAuthCache.set(cacheKey, { accountId: account.id, expires: Date.now() + BASIC_TTL_MS });
     return account;
   }

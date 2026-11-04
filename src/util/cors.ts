@@ -12,6 +12,6 @@ import type { FastifyCorsOptions } from "@fastify/cors";
 export const CORS_MAX_AGE = 7200;
 
 export const corsOptions: FastifyCorsOptions = {
-  origin: true,
+  origin: process.env.PILOT_MODE === "1" ? (process.env.CORS_ORIGINS ?? "").split(",").filter(Boolean) : true,
   maxAge: CORS_MAX_AGE,
 };

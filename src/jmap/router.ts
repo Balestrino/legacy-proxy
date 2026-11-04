@@ -156,6 +156,7 @@ async function runCall(
   const [name, rawArgs, callId] = call;
   const t0 = Date.now();
   try {
+    if (process.env.PILOT_MODE === "1" && name === "PushSubscription/set") throw new JmapError("forbidden", "External push is disabled during the private pilot");
     const args = resolveArgs(rawArgs, prior, createdIds) as Record<string, unknown>;
     const handler = Object.hasOwn(ctx.methods, name) ? ctx.methods[name] : undefined;
     if (!handler) throw unknownMethod(name);

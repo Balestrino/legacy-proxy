@@ -1,0 +1,26 @@
+FROM node:22-alpine@sha256:025b8e975a61d94e33abeafaad1255ef44e4898cf1a1b6446860009c72e6d284 AS build
+WORKDIR /app
+RUN apk add --no-cache python3 make g++ sqlite-dev
+COPY package.json package-lock.json tsconfig.json ./
+RUN npm ci --no-audit --no-fund
+COPY src ./src
+COPY test/unit ./test/unit
+COPY vitest.config.ts ./
+COPY webmail-plugin ./webmail-plugin
+RUN npm run build
+RUN npm test -- --maxWorkers=1 --minWorkers=1
+RUN npm prune --omit=dev --no-audit --no-fund
+
+FROM node:22-alpine@sha256:025b8e975a61d94e33abeafaad1255ef44e4898cf1a1b6446860009c72e6d284
+WORKDIR /app
+ENV NODE_ENV=production DATA_DIR=/data PORT=8080
+RUN apk add --no-cache sqlite-libs tini \
+ && addgroup -S -g 10001 proxy && adduser -S -u 10001 -G proxy proxy \
+ && mkdir /data && chown proxy:proxy /data
+COPY --from=build /app/package.json /app/package-lock.json ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+USER 10001:10001
+EXPOSE 8080
+ENTRYPOINT ["/sbin/tini", "--"]
+CMD ["node", "dist/server.js"]
