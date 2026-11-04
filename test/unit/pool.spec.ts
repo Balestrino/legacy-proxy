@@ -3,7 +3,7 @@
 // never lent to two callers at once -- and, just as important, that every exit
 // path gives it back. A leaked lease wedges the account once the cap is hit.
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 
 const opened: FakeClient[] = [];
@@ -65,8 +65,46 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
 beforeEach(() => {
   opened.length = 0;
 });
+afterEach(() => vi.unstubAllEnvs());
 
 describe("ImapPool", () => {
+  it("reserves opening slots before concurrent authentication finishes", async () => {
+    const pool = makePool();
+    let peak = 0;
+    await Promise.all(Array.from({ length: 16 }, () => pool.withConnection(account, "interactive", async () => {
+      peak = Math.max(peak, opened.length);
+      await settle();
+    })));
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(opened).toHaveLength(3);
+    await pool.closeAll();
+  });
+
+  it("bounds the private pilot to two interactive and one bulk connection", async () => {
+    vi.stubEnv("PILOT_MODE", "1");
+    const pool = makePool();
+    await Promise.all(Array.from({ length: 12 }, (_, i) => pool.withConnection(account, i % 2 ? "interactive" : "bulk", async () => { await settle(); })));
+    expect(opened).toHaveLength(3);
+    await pool.closeAll();
+    expect(opened.every(c => c.loggedOut)).toBe(true);
+  });
+
+  it("closes dropped connections rather than losing track of live sockets", async () => {
+    vi.useFakeTimers();
+    try {
+      const pool = makePool();
+      const lease = await pool.acquire(account);
+      lease.release();
+      const stale = lease.client as unknown as FakeClient;
+      stale.noopShouldFail = true;
+      vi.advanceTimersByTime(60_000);
+      const next = await pool.acquire(account);
+      expect(stale.usable).toBe(false);
+      next.release();
+      await pool.closeAll();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("gives concurrent callers distinct connections", async () => {
     const pool = makePool();
     const a = await pool.acquire(account, "interactive");

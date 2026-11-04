@@ -12,6 +12,7 @@ import { ImapPool } from "./imap/pool.js";
 import { resolveProvider, resolveProviderName } from "./auth/providers.js";
 import { sealCredentials, openCredentials, type Credentials } from "./auth/credentials.js";
 import { makeSession, signSession, verifySession } from "./auth/session.js";
+import { PendingChecks } from "./auth/pending.js";
 import { buildSession } from "./jmap/session.js";
 import { KNOWN_CAPABILITIES } from "./jmap/capabilities.js";
 import { dispatch, type RequestEnvelope } from "./jmap/router.js";
@@ -440,6 +441,7 @@ app.get<{ Querystring: { types?: string; closeafter?: string; ping?: string } }>
 const basicAuthCache = new Map<string, { accountId: number; expires: number }>();
 const BASIC_TTL_MS = pilotEnabled() ? 60_000 : 5 * 60_000;
 const authFailures = new AuthFailures();
+const basicAuthChecks = new PendingChecks<import("./state/store.js").AccountRow | null>();
 
 async function authn(req: {
   headers: Record<string, string | string[] | undefined>;
@@ -461,34 +463,41 @@ async function authn(req: {
     if (cached && cached.expires > Date.now()) {
       return store.getAccountById(cached.accountId) ?? null;
     }
-    const decoded = Buffer.from(h.slice("Basic ".length).trim(), "base64").toString("utf8");
-    const colon = decoded.indexOf(":");
-    if (colon < 1) return null;
-    const username = decoded.slice(0, colon);
-    const password = decoded.slice(colon + 1);
+    return basicAuthChecks.run(cacheKey, async () => {
+      const decoded = Buffer.from(h.slice("Basic ".length).trim(), "base64").toString("utf8");
+      const colon = decoded.indexOf(":");
+      if (colon < 1) return null;
+      const username = decoded.slice(0, colon);
+      const password = decoded.slice(colon + 1);
 
-    if (!pilotAllowsImap(username)) return null;
-    const providerName = resolveProviderName(cfg, { username });
-    const provider = resolveProvider(cfg, providerName);
-    const creds: Credentials = { mech: "PLAIN", username, password };
+      if (!pilotAllowsImap(username)) return null;
+      const providerName = resolveProviderName(cfg, { username });
+      const provider = resolveProvider(cfg, providerName);
+      const creds: Credentials = { mech: "PLAIN", username, password };
 
-    if (pilotEnabled() && !authFailures.begin(username.toLowerCase())) return null;
-    let probe;
-    try {
-      probe = await openImap({ provider, creds });
-      if (pilotEnabled()) authFailures.finish(username.toLowerCase(), true);
-    } catch (e) {
-      if (pilotEnabled()) authFailures.finish(username.toLowerCase(), false);
-      log.warn({ err: (e as Error).message, provider: providerName, username }, "basic-auth IMAP probe failed");
-      return null;
-    }
-    const vault = await sealCredentials(cfg.vaultKey, creds);
-    const account = store.upsertAccount({
-      slug: `${providerName}:${username}`,
-      kind: providerName,
-      host: provider.imap.host,
-      username,
-      vault,
+      if (pilotEnabled() && !authFailures.begin(username.toLowerCase())) return null;
+      let probe;
+      try {
+        probe = await openImap({ provider, creds });
+        if (pilotEnabled()) authFailures.finish(username.toLowerCase(), true);
+      } catch (e) {
+        const responseText = (e as { responseText?: string }).responseText ?? "";
+        if (/maximum number of connections|too many connections|temporarily unavailable/i.test(responseText)) {
+          if (pilotEnabled()) authFailures.finish(username.toLowerCase(), null);
+          log.warn({ provider: providerName, ...imapErrorDetails(e) }, "IMAP authentication temporarily unavailable");
+          throw Object.assign(new Error("Mail provider temporarily unavailable; retry shortly"), { statusCode: 503 });
+        }
+        if (pilotEnabled()) authFailures.finish(username.toLowerCase(), false);
+        log.warn({ ...imapErrorDetails(e), provider: providerName, username }, "basic-auth IMAP probe failed");
+        return null;
+      }
+      const vault = await sealCredentials(cfg.vaultKey, creds);
+      const account = store.upsertAccount({
+        slug: `${providerName}:${username}`,
+        kind: providerName,
+        host: provider.imap.host,
+        username,
+        vault,
     });
     // Keep the validated connection: the JMAP request this auth is for will
     // need one immediately.
@@ -496,6 +505,7 @@ async function authn(req: {
     for (const [key, value] of basicAuthCache) if (value.expires <= Date.now() || value.accountId === account.id) basicAuthCache.delete(key);
     basicAuthCache.set(cacheKey, { accountId: account.id, expires: Date.now() + BASIC_TTL_MS });
     return account;
+    });
   }
 
   return null;

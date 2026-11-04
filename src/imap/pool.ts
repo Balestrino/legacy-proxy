@@ -50,6 +50,8 @@ export interface Lease {
 
 export class ImapPool {
   private entries = new Map<string, PoolEntry[]>();
+  private opening = new Map<string, number>();
+  private closing = false;
   // Callers parked waiting for a connection to come free, per pool key.
   private waiters = new Map<string, Array<() => void>>();
 
@@ -83,10 +85,13 @@ export class ImapPool {
   async acquire(account: AccountRow, role: PoolRole = "interactive"): Promise<Lease> {
     const key = `${account.id}:${role}`;
     for (;;) {
+      if (this.closing) throw new Error("IMAP pool is closing");
       const entry = await this.takeFree(account, key, role);
       if (entry) return this.leaseFor(key, entry);
       // At the cap with everything busy: park until someone releases, then
       // re-run the whole selection (the freed entry may have died meanwhile).
+      // A release may have happened while awaiting takeFree's null result.
+      if (this.canAcquire(key, role)) continue;
       await this.waitForRelease(key);
     }
   }
@@ -121,14 +126,41 @@ export class ImapPool {
       }
     }
 
-    if ((this.entries.get(key)?.length ?? 0) >= MAX_PER_ROLE[role]) return null;
+    if (this.connectionCount(key) >= this.roleLimit(role)) return null;
+    // Reserve before the first await: concurrent callers otherwise all see
+    // the same free slot and exceed the cap during decrypt/TLS/login.
+    this.opening.set(key, (this.opening.get(key) ?? 0) + 1);
+    try {
+      const provider = resolveProvider(this.cfg, account.kind);
+      const creds: Credentials = await openCredentials(this.cfg.vaultKey, account.vault);
+      const client = await openImap({ provider, creds });
+      if (this.closing) {
+        client.close();
+        throw new Error("IMAP pool is closing");
+      }
+      const entry: PoolEntry = { client, lastUsed: Date.now(), busy: true };
+      this.attach(account, key, entry);
+      return entry;
+    } finally {
+      const remaining = (this.opening.get(key) ?? 1) - 1;
+      if (remaining) this.opening.set(key, remaining);
+      else this.opening.delete(key);
+      this.wake(key);
+    }
+  }
 
-    const provider = resolveProvider(this.cfg, account.kind);
-    const creds: Credentials = await openCredentials(this.cfg.vaultKey, account.vault);
-    const client = await openImap({ provider, creds });
-    const entry: PoolEntry = { client, lastUsed: Date.now(), busy: true };
-    this.attach(account, key, entry);
-    return entry;
+  private roleLimit(role: PoolRole): number {
+    // Leave room for fresh authentication and the user's other clients on
+    // providers with a ten-connection limit, such as Lundax.
+    return process.env.PILOT_MODE === "1" ? (role === "interactive" ? 2 : 1) : MAX_PER_ROLE[role];
+  }
+
+  private connectionCount(key: string): number {
+    return (this.entries.get(key)?.length ?? 0) + (this.opening.get(key) ?? 0);
+  }
+
+  private canAcquire(key: string, role: PoolRole): boolean {
+    return this.closing || this.connectionCount(key) < this.roleLimit(role) || (this.entries.get(key) ?? []).some(e => !e.busy);
   }
 
   private leaseFor(key: string, entry: PoolEntry): Lease {
@@ -171,8 +203,8 @@ export class ImapPool {
   // logged out.
   adopt(account: AccountRow, client: ImapFlow): void {
     const key = `${account.id}:interactive`;
-    if ((this.entries.get(key)?.length ?? 0) >= MAX_PER_ROLE.interactive) {
-      client.logout().catch(() => {});
+    if (this.closing || this.connectionCount(key) >= this.roleLimit("interactive")) {
+      client.logout().catch(() => client.close());
       return;
     }
     this.attach(account, key, { client, lastUsed: Date.now(), busy: false });
@@ -200,20 +232,22 @@ export class ImapPool {
     const list = this.entries.get(key);
     if (!list) return;
     const i = list.indexOf(entry);
-    if (i >= 0) list.splice(i, 1);
+    if (i >= 0) {
+      list.splice(i, 1);
+      entry.client.close();
+    }
     if (list.length === 0) this.entries.delete(key);
   }
 
   async closeAll(): Promise<void> {
-    for (const list of this.entries.values()) {
-      for (const e of list) {
-        try {
-          await e.client.logout();
-        } catch {
-          // best effort
-        }
-      }
-    }
+    this.closing = true;
+    // Logout emits close, which mutates the pool. Iterate a snapshot so no
+    // socket is skipped when the array shrinks under the loop.
+    const all = [...this.entries.values()].flat();
+    await Promise.allSettled(all.map(async e => {
+      try { await e.client.logout(); }
+      finally { e.client.close(); }
+    }));
     this.entries.clear();
     // Nobody is coming back for these; unblock anyone still parked.
     for (const queue of this.waiters.values()) for (const resolve of queue) resolve();

@@ -29,10 +29,10 @@ export class AuthFailures {
     this.global.push(now);
     return true;
   }
-  finish(username: string, success: boolean): void {
+  finish(username: string, success: boolean | null): void {
     this.pending.delete(username);
     if (success) this.failures.delete(username);
-    else this.failures.set(username, [...(this.failures.get(username) ?? []), this.now()]);
+    else if (success === false) this.failures.set(username, [...(this.failures.get(username) ?? []), this.now()]);
   }
 }
 

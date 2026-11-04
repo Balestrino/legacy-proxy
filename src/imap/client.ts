@@ -33,7 +33,14 @@ export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
   client.on("error", (err: unknown) => {
     log.debug({ host: provider.imap.host, ...imapErrorDetails(err) }, "imap connection error");
   });
-  await client.connect();
+  try {
+    await client.connect();
+  } catch (err) {
+    // A rejected login can leave the TLS socket open. It must not consume
+    // the provider's per-user connection allowance after the probe fails.
+    client.close();
+    throw err;
+  }
   log.debug({ host: provider.imap.host, mech: creds.mech }, "imap connected");
   return client;
 }
