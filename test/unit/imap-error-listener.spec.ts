@@ -4,7 +4,7 @@
 
 import net from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
-import { openImap } from "../../src/imap/client.js";
+import { isImapTemporaryFailure, openImap } from "../../src/imap/client.js";
 
 let server: net.Server | null = null;
 afterEach(() => {
@@ -33,6 +33,11 @@ function startServer(): Promise<net.Server> {
 }
 
 describe("openImap", () => {
+  it("distinguishes network and capacity failures from rejected credentials", () => {
+    expect(isImapTemporaryFailure(Object.assign(new Error("read ETIMEDOUT"), { code: "ETIMEDOUT" }))).toBe(true);
+    expect(isImapTemporaryFailure({ authenticationFailed: true, responseStatus: "NO", responseText: "Maximum number of connections from user+IP exceeded" })).toBe(true);
+    expect(isImapTemporaryFailure({ authenticationFailed: true, responseStatus: "NO", responseText: "Authentication failed" })).toBe(false);
+  });
   it("leaves no client without an error listener", async () => {
     server = await startServer();
     const port = (server.address() as net.AddressInfo).port;

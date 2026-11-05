@@ -67,6 +67,14 @@ export function liveMailboxStatus(accountId: number, path: string): LiveMailboxS
   return liveStatus.get(accountId)?.get(path);
 }
 
+// Email mutations already know the affected folders. Record their ids so
+// clients can refresh only those counts instead of reloading every mailbox.
+export function recordMailboxUpdates(store: Store, accountId: number, mailboxIdxs: Iterable<number>): void {
+  const updated = [...new Set(mailboxIdxs)].map((mailboxIdx) => encodeMailboxId({ accountIdx: accountId, mailboxIdx }));
+  if (updated.length) store.recordChanges(accountId, "mailbox", { updated });
+  else store.bumpState(accountId, "mailbox");
+}
+
 export async function listMailboxes(
   client: ImapFlow,
   account: AccountRow,

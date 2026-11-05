@@ -39,11 +39,21 @@ export class AuthFailures {
 export function installPilotGuards<L extends FastifyBaseLogger>(app: FastifyInstance<RawServerDefault, RawRequestDefaultExpression, RawReplyDefaultExpression, L>, cfg: AppConfig): void {
   if (!pilotEnabled()) return;
   const origins = new Set((process.env.CORS_ORIGINS ?? "").split(",").filter(Boolean));
-  let active = 0;
-  const admitted = new WeakSet<FastifyRequest>();
+  // Session checks and long-lived event streams must not compete with a
+  // folder refresh or attachment download for the same request slots.
+  const active = { work: 0, session: 0, events: 0 };
+  type Lane = keyof typeof active;
+  const admitted = new WeakMap<FastifyRequest, Lane>();
   const buckets = new Map<string, { at: number; count: number }>();
+  const release = (req: FastifyRequest) => {
+    const lane = admitted.get(req);
+    if (lane) {
+      admitted.delete(req);
+      active[lane]--;
+    }
+  };
   app.addHook("onRequest", async (req, reply) => {
-    const pathname = req.url.split("?")[0];
+    const pathname = req.url.split("?")[0]!.replace(/\/+$/, "");
     reply.header("Cache-Control", "no-store");
     reply.header("X-Content-Type-Options", "nosniff");
     if (req.headers.origin && !origins.has(req.headers.origin)) return reply.code(403).send({ error: "origin not allowed" });
@@ -53,25 +63,27 @@ export function installPilotGuards<L extends FastifyBaseLogger>(app: FastifyInst
     for (const [key, value] of buckets) if (now - value.at >= 60_000) buckets.delete(key);
     // The peer is a shared local proxy. Bound both the entire service and
     // each credential without trusting client-controlled forwarded headers.
+    const lane: Lane = pathname === "/jmap/session" || pathname === "/.well-known/jmap" ? "session" : pathname === "/jmap/eventsource" ? "events" : "work";
     const key = crypto.createHash("sha256").update(req.headers.authorization ?? "anonymous").digest("hex");
-    for (const [bucketKey, limit] of [["global", 600], [key, 180]] as const) {
+    // A normal Bulwark sync can exceed 180 requests in a minute. Keep the
+    // concurrency and authentication caps, but allow that legitimate burst.
+    const perCredential = lane === "work" ? 600 : 60;
+    const globalLimit = lane === "work" ? 1200 : 120;
+    for (const [bucketKey, limit] of [[`${lane}:global`, globalLimit], [`${lane}:${key}`, perCredential]] as const) {
       const bucket = buckets.get(bucketKey) ?? { at: now, count: 0 };
-      if (++bucket.count > limit) return reply.header("Retry-After", "60").code(429).send({ error: "rate limited" });
+      if (++bucket.count > limit) return reply.header("Retry-After", String(Math.max(1, Math.ceil((bucket.at + 60_000 - now) / 1000)))).code(429).send({ error: "rate limited" });
       buckets.set(bucketKey, bucket);
     }
-    if (active >= cfg.limits.maxConcurrentRequests) return reply.header("Retry-After", "2").code(429).send({ error: "too many concurrent requests" });
-    active++;
-    admitted.add(req);
+    const maxActive = lane === "events" ? 4 : cfg.limits.maxConcurrentRequests;
+    if (active[lane] >= maxActive) return reply.header("Retry-After", "2").code(429).send({ error: "too many concurrent requests" });
+    active[lane]++;
+    admitted.set(req, lane);
     // Also releases slots for aborted responses and long-lived SSE streams.
-    reply.raw.once("close", () => {
-      if (admitted.delete(req)) active--;
-    });
+    reply.raw.once("close", () => release(req));
   });
-  app.addHook("onResponse", async (req) => {
-    if (admitted.delete(req)) active--;
-  });
+  app.addHook("onResponse", async (req) => release(req));
   app.addHook("preValidation", async (req, reply) => {
-    if (req.method !== "POST" || req.url.split("?")[0] !== "/jmap") return;
+    if (req.method !== "POST" || req.url.split("?")[0]!.replace(/\/+$/, "") !== "/jmap") return;
     const calls = (req.body as { methodCalls?: unknown })?.methodCalls;
     if (!Array.isArray(calls) || calls.length > cfg.limits.maxCallsInRequest) return reply.code(400).send({ error: "invalid methodCalls" });
     for (const call of calls) {

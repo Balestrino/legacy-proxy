@@ -154,14 +154,17 @@ function makeMethodTable(): Record<string, Handler> {
     "Mailbox/get": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
         mailboxGet(a as never, { account: c.account, client, store: c.store }),
+        true,
       ),
     "Mailbox/query": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
         mailboxQuery(a as never, { account: c.account, client, store: c.store }),
+        true,
       ),
     "Mailbox/queryChanges": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
         mailboxQueryChanges(a as never, { account: c.account, client, store: c.store }),
+        true,
       ),
     "Mailbox/changes": async (a, c) =>
       mailboxChanges(a as never, { account: c.account, store: c.store }),
@@ -172,10 +175,12 @@ function makeMethodTable(): Record<string, Handler> {
     "Email/query": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
         emailQuery(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
+        true,
       ),
     "Email/get": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
         emailGet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
+        true,
       ),
     "Email/set": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
@@ -186,6 +191,7 @@ function makeMethodTable(): Record<string, Handler> {
     "Email/queryChanges": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
         emailQueryChanges(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
+        true,
       ),
     "Email/copy": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
@@ -202,10 +208,12 @@ function makeMethodTable(): Record<string, Handler> {
     "Thread/get": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
         threadGet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
+        true,
       ),
     "Thread/changes": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
         threadChanges(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
+        true,
       ),
     "PushSubscription/get": async (a, c) =>
       pushSubscriptionGet(a as never, { account: c.account, store: c.store, dispatcher: c.dispatcher }),

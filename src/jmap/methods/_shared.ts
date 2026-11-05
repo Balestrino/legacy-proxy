@@ -34,9 +34,9 @@ export function changesOrCannotCalculate(
   };
 }
 
-// Build a `*/changes` response from the in-memory change log. Falls back to
+// Build a `*/changes` response from the retained change log. Falls back to
 // `cannotCalculateChanges` whenever the log lost the period the client is
-// asking about (eviction, restart, or a sinceState we don't recognise).
+// asking about (eviction, an unlogged change, or an unknown sinceState).
 //
 // Per RFC 8620 §5.2: an id that ends up in `created` MUST NOT also appear in
 // `updated`, and an id in `destroyed` overrides any earlier `created`/`updated`.

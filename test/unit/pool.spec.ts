@@ -30,6 +30,7 @@ class FakeClient extends EventEmitter {
 }
 
 vi.mock("../../src/imap/client.js", () => ({
+  isImapConnectionFailure: (e: { code?: string }) => e?.code === "ECONNRESET",
   openImap: vi.fn(async () => {
     const c = new FakeClient();
     opened.push(c);
@@ -68,6 +69,20 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("ImapPool", () => {
+  it("reconnects once for interrupted reads but never replays a mutation", async () => {
+    const pool = makePool();
+    let attempts = 0;
+    const interrupted = Object.assign(new Error("reset"), { code: "ECONNRESET" });
+    expect(await pool.withConnection(account, "interactive", async () => {
+      if (++attempts === 1) throw interrupted;
+      return "recovered";
+    }, true)).toBe("recovered");
+    expect(opened).toHaveLength(2);
+    attempts = 0;
+    await expect(pool.withConnection(account, "interactive", async () => { attempts++; throw interrupted; })).rejects.toThrow("reset");
+    expect(attempts).toBe(1);
+    await pool.closeAll();
+  });
   it("reserves opening slots before concurrent authentication finishes", async () => {
     const pool = makePool();
     let peak = 0;
@@ -97,7 +112,7 @@ describe("ImapPool", () => {
       lease.release();
       const stale = lease.client as unknown as FakeClient;
       stale.noopShouldFail = true;
-      vi.advanceTimersByTime(60_000);
+      vi.advanceTimersByTime(35_000);
       const next = await pool.acquire(account);
       expect(stale.usable).toBe(false);
       next.release();
@@ -220,7 +235,7 @@ describe("ImapPool", () => {
       (a.client as unknown as FakeClient).noopShouldFail = true;
 
       // Push past the NOOP freshness window so the next acquire probes it.
-      vi.advanceTimersByTime(60_000);
+      vi.advanceTimersByTime(35_000);
       const b = await pool.acquire(account, "interactive");
 
       expect((a.client as unknown as FakeClient).noopCalls).toBe(1);
@@ -250,5 +265,27 @@ describe("ImapPool", () => {
 
     await pending;
     expect(got).toBe(true);
+  });
+
+  it("retires idle connections before their socket timeout and cancels retirement while borrowed", async () => {
+    vi.useFakeTimers();
+    const pool = makePool();
+    try {
+      const first = await pool.acquire(account);
+      first.release();
+      vi.advanceTimersByTime(20_000);
+      const borrowed = await pool.acquire(account);
+      vi.advanceTimersByTime(50_000);
+      expect(borrowed.client.usable).toBe(true);
+      borrowed.release();
+      vi.advanceTimersByTime(45_000);
+      expect(borrowed.client.usable).toBe(false);
+      const fresh = await pool.acquire(account);
+      expect(fresh.client).not.toBe(first.client);
+      fresh.release();
+    } finally {
+      await pool.closeAll();
+      vi.useRealTimers();
+    }
   });
 });

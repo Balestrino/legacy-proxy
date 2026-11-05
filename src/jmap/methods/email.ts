@@ -8,7 +8,7 @@ import { withMailbox } from "../../imap/client.js";
 import { fetchByUid } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
 import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search.js";
-import { listMailboxes, refreshMailboxCounts } from "./mailbox.js";
+import { listMailboxes, recordMailboxUpdates, refreshMailboxCounts } from "./mailbox.js";
 import { log } from "../../util/log.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { headersToEmailHeaders, projectHeaderProp } from "../../imap/headers.js";
@@ -993,16 +993,7 @@ export async function emailSet(
       updated: Object.keys(updated),
       destroyed: [...destroyed],
     });
-    // Folder counts (totalEmails / unreadEmails) move whenever we add, move,
-    // delete, or change Seen — so any successful Email/set mutation also
-    // invalidates the Mailbox state. Without this, clients keyed on
-    // Mailbox.state never refresh the inbox unread counter after a flag flip.
-    // We don't record per-mailbox-id changes here (they aren't meaningful
-    // without knowing which folders the affected emails actually live in),
-    // so any subsequent Mailbox/changes will see a state move with no log
-    // entries → cannotCalculateChanges. That's the same answer it gave
-    // before, just more explicit.
-    ctx.store.bumpState(ctx.account.id, "mailbox");
+    recordMailboxUpdates(ctx.store, ctx.account.id, touchedMailboxes);
     // Refresh counts for just the folders this mutation touched (one STATUS
     // each) so the next Mailbox/get doesn't pay a full LIST+STATUS sweep.
     await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, [...touchedMailboxes]).catch(() => {});
@@ -1708,8 +1699,9 @@ export async function emailImport(
     ctx.store.recordChanges(ctx.account.id, "email", {
       created: Object.values(created).map((c) => c.id),
     });
-    ctx.store.bumpState(ctx.account.id, "mailbox");
-    await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, mailboxIdxsOf(Object.values(created).map((c) => c.id))).catch(() => {});
+    const touched = mailboxIdxsOf(Object.values(created).map((c) => c.id));
+    recordMailboxUpdates(ctx.store, ctx.account.id, touched);
+    await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, touched).catch(() => {});
   }
   return {
     accountId: args.accountId,
@@ -1828,8 +1820,8 @@ export async function searchSnippetGet(
 
 // --- Email/changes, Email/queryChanges, Email/copy ------------------------
 
-// Email/changes is answered from the in-memory change log when sinceState
-// falls inside the retained window. Outside that window (or after a restart)
+// Email/changes is answered from the persistent change log when sinceState
+// falls inside the retained window. Outside that window or across a gap
 // we degrade to `cannotCalculateChanges` honestly — we never fabricate a diff.
 export async function emailChanges(
   args: { accountId: string; sinceState: string },
@@ -1980,11 +1972,11 @@ export async function emailCopy(
       created: Object.values(created).map((c) => c.id),
       destroyed: args.onSuccessDestroyOriginal ? successfulOriginals : [],
     });
-    ctx.store.bumpState(ctx.account.id, "mailbox");
     const touched = mailboxIdxsOf([
       ...Object.values(created).map((c) => c.id),
       ...(args.onSuccessDestroyOriginal ? successfulOriginals : []),
     ]);
+    recordMailboxUpdates(ctx.store, ctx.account.id, touched);
     await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, touched).catch(() => {});
   }
 

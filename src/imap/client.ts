@@ -22,6 +22,10 @@ export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
     host: provider.imap.host,
     port: provider.imap.port,
     secure: provider.imap.secure ?? true,
+    connectionTimeout: 15_000,
+    greetingTimeout: 15_000,
+    socketTimeout: 60_000,
+    maxIdleTime: 30_000,
     auth,
     logger: imapflowLogger,
   });
@@ -43,6 +47,19 @@ export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
   }
   log.debug({ host: provider.imap.host, mech: creds.mech }, "imap connected");
   return client;
+}
+
+/** Transport outages and provider capacity are not bad passwords. */
+export function isImapTemporaryFailure(error: unknown): boolean {
+  const e = error as { authenticationFailed?: boolean; responseStatus?: string; responseText?: string; code?: string; message?: string };
+  if (/maximum number of connections|too many connections|temporarily unavailable|try again|unavailable/i.test(e?.responseText ?? "")) return true;
+  if (e?.authenticationFailed || e?.responseStatus === "NO") return false;
+  return true;
+}
+
+export function isImapConnectionFailure(error: unknown): boolean {
+  const code = (error as { code?: string })?.code ?? "";
+  return ["ETIMEOUT", "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "NoConnection", "ConnectionClosed", "ConnectionNotAvailable"].includes(code);
 }
 
 // imapflow reports a failed MOVE or COPY only by returning false and logging

@@ -117,6 +117,23 @@ CREATE TABLE IF NOT EXISTS state_log (
   PRIMARY KEY (account_id, kind)
 );
 
+-- Retain a bounded, complete history across proxy restarts. The floor is the
+-- oldest state from which every following change can still be reconstructed.
+CREATE TABLE IF NOT EXISTS change_log (
+  account_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  state INTEGER NOT NULL,
+  action TEXT NOT NULL,
+  id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS change_log_state_idx ON change_log(account_id, kind, state);
+CREATE TABLE IF NOT EXISTS change_log_coverage (
+  account_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  floor INTEGER NOT NULL,
+  PRIMARY KEY (account_id, kind)
+);
+
 CREATE TABLE IF NOT EXISTS blob_cache (
   id         TEXT PRIMARY KEY,
   account_id INTEGER NOT NULL,
@@ -229,20 +246,9 @@ export class Store {
     return this.prep(`SELECT * FROM account WHERE id = ?`).get(id) as AccountRow | undefined;
   }
 
-  // In-memory change log. Each entry records a single id-level mutation
-  // (`created` / `updated` / `destroyed`) tagged with the post-mutation state
-  // for its kind, so `*/changes(sinceState)` can replay the diff. The log is
-  // bounded per (account, kind) — when the buffer is exceeded we accept that
-  // any sinceState referring to an evicted entry must answer
-  // `cannotCalculateChanges`.
-  //
-  // We keep this in memory because it doesn't need to survive a restart: the
-  // proxy promises `cannotCalculateChanges` whenever the log can't reconstruct
-  // the diff, and a restart is one such case. Persisting it would add IO
-  // pressure on every Email/set / Mailbox/set without changing what clients
-  // can observe.
+  // Persist changes with their counters in one transaction. Losing the
+  // history at every restart forced otherwise current clients into full sync.
   private static readonly CHANGE_LOG_LIMIT = 1024;
-  private changeLog = new Map<string, ChangeLogEntry[]>();
 
   recordChanges(
     accountId: number,
@@ -255,15 +261,24 @@ export class Store {
     if (created.length === 0 && updated.length === 0 && destroyed.length === 0) {
       return this.getState(accountId, kind);
     }
-    const newState = this.nextState(accountId, kind);
-    const key = `${accountId}|${kind}`;
-    const buf = this.changeLog.get(key) ?? [];
-    for (const id of created) buf.push({ state: newState, action: "created", id });
-    for (const id of updated) buf.push({ state: newState, action: "updated", id });
-    for (const id of destroyed) buf.push({ state: newState, action: "destroyed", id });
-    while (buf.length > Store.CHANGE_LOG_LIMIT) buf.shift();
-    this.changeLog.set(key, buf);
-    return newState;
+    return this.db.transaction(() => {
+      this.prep(`INSERT OR IGNORE INTO change_log_coverage(account_id, kind, floor) VALUES(?,?,?)`)
+        .run(accountId, kind, this.getState(accountId, kind));
+      const newState = this.nextState(accountId, kind);
+      const insert = this.prep(`INSERT INTO change_log(account_id, kind, state, action, id) VALUES(?,?,?,?,?)`);
+      for (const [action, ids] of [["created", created], ["updated", updated], ["destroyed", destroyed]] as const) {
+        for (const id of ids) insert.run(accountId, kind, newState, action, id);
+      }
+      const evict = this.prep(`SELECT state FROM change_log WHERE account_id = ? AND kind = ? ORDER BY state DESC, rowid DESC LIMIT 1 OFFSET ?`)
+        .get(accountId, kind, Store.CHANGE_LOG_LIMIT) as { state: number } | undefined;
+      if (evict) {
+        // Never retain half of one mutation: that would fabricate an
+        // incomplete diff while claiming it was complete.
+        this.prep(`DELETE FROM change_log WHERE account_id = ? AND kind = ? AND state <= ?`).run(accountId, kind, evict.state);
+        this.prep(`UPDATE change_log_coverage SET floor = MAX(floor, ?) WHERE account_id = ? AND kind = ?`).run(evict.state, accountId, kind);
+      }
+      return newState;
+    })();
   }
 
   // Resolve a sinceState string against the change log. Returns either the
@@ -273,13 +288,19 @@ export class Store {
   entriesSince(accountId: number, kind: string, sinceState: number, currentState: number): ChangeLogEntry[] | null {
     if (sinceState === currentState) return [];
     if (sinceState > currentState) return null;
-    const key = `${accountId}|${kind}`;
-    const buf = this.changeLog.get(key);
-    if (!buf || buf.length === 0) return null;
-    // If the oldest entry's state > sinceState + 1 then we're missing the
-    // intermediate ones (got evicted). Conservative: bail.
-    if (buf[0]!.state > sinceState + 1) return null;
-    return buf.filter((e) => e.state > sinceState && e.state <= currentState);
+    const coverage = this.prep(`SELECT floor FROM change_log_coverage WHERE account_id = ? AND kind = ?`)
+      .get(accountId, kind) as { floor: number } | undefined;
+    if (!coverage || sinceState < coverage.floor) return null;
+    const entries = this.prep(`SELECT state, action, id FROM change_log WHERE account_id = ? AND kind = ? AND state > ? AND state <= ? ORDER BY state, rowid`)
+      .all(accountId, kind, sinceState, currentState) as ChangeLogEntry[];
+    // A rollback to an older proxy can advance state_log without writing
+    // this history. Never claim an empty or complete diff across that gap.
+    let covered = sinceState;
+    for (const entry of entries) {
+      if (entry.state > covered + 1) return null;
+      covered = entry.state;
+    }
+    return covered === currentState ? entries : null;
   }
 
   // A state move with no entries behind it (an IDLE arrival, a folder count
@@ -287,8 +308,13 @@ export class Store {
   // `*/changes` then answers `cannotCalculateChanges` instead of an empty diff
   // that hides the change.
   bumpState(accountId: number, kind: string): number {
-    this.changeLog.delete(`${accountId}|${kind}`);
-    return this.nextState(accountId, kind);
+    return this.db.transaction(() => {
+      const state = this.nextState(accountId, kind);
+      this.prep(`DELETE FROM change_log WHERE account_id = ? AND kind = ?`).run(accountId, kind);
+      this.prep(`INSERT INTO change_log_coverage(account_id, kind, floor) VALUES(?,?,?) ON CONFLICT(account_id, kind) DO UPDATE SET floor = excluded.floor`)
+        .run(accountId, kind, state);
+      return state;
+    })();
   }
 
   private nextState(accountId: number, kind: string): number {

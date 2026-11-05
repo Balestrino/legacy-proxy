@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { AuthFailures, installPilotGuards, pilotAllowsImap } from "../../src/util/pilot.js";
 import type { AppConfig } from "../../src/util/config.js";
 
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
 it("requires an explicit IMAP account allowlist in pilot mode", () => {
   vi.stubEnv("PILOT_MODE", "1");
@@ -37,5 +37,46 @@ it("blocks legacy login tokens, foreign origins, oversized calls and releases re
   expect((await app.inject({ method: "POST", url: "/jmap", headers: { origin: "https://evil.invalid" }, payload: valid })).statusCode).toBe(403);
   expect((await app.inject({ method: "POST", url: "/jmap", payload: { methodCalls: [["Email/get", { ids: ["1", "2"] }, "a"]] } })).statusCode).toBe(400);
   for (let i = 0; i < 2; i++) expect((await app.inject({ method: "POST", url: "/jmap", payload: valid })).statusCode).toBe(200);
+  await app.close();
+});
+
+it("allows normal sync bursts, bounds abuse and keeps session discovery usable", async () => {
+  vi.stubEnv("PILOT_MODE", "1");
+  vi.spyOn(Date, "now").mockReturnValue(1000);
+  const app = Fastify({ routerOptions: { ignoreTrailingSlash: true } });
+  installPilotGuards(app, { limits: { maxConcurrentRequests: 1, maxCallsInRequest: 2, maxObjectsInGet: 1, maxObjectsInSet: 1 } } as AppConfig);
+  app.post("/jmap", async () => ({ ok: true }));
+  app.get("/jmap/session", async () => ({ ok: true }));
+  const payload = { methodCalls: [["Core/echo", {}, "a"]] };
+  try {
+    for (let i = 0; i < 600; i++) {
+      expect((await app.inject({ method: "POST", url: "/jmap/", payload })).statusCode).toBe(200);
+    }
+    const limited = await app.inject({ method: "POST", url: "/jmap", payload });
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers["retry-after"]).toBe("60");
+    expect((await app.inject({ url: "/jmap/session" })).statusCode).toBe(200);
+  } finally { await app.close(); }
+});
+
+it("reserves session capacity even while work is saturated and applies guards to trailing slashes", async () => {
+  vi.stubEnv("PILOT_MODE", "1");
+  const app = Fastify({ routerOptions: { ignoreTrailingSlash: true } });
+  installPilotGuards(app, { limits: { maxConcurrentRequests: 1, maxCallsInRequest: 2, maxObjectsInGet: 1, maxObjectsInSet: 1 } } as AppConfig);
+  let release!: () => void;
+  let started!: () => void;
+  const began = new Promise<void>(r => { started = r; });
+  const hold = new Promise<void>(r => { release = r; });
+  app.post("/jmap", async () => { started(); await hold; return { ok: true }; });
+  app.get("/jmap/session", async () => ({ ok: true }));
+  const payload = { methodCalls: [["Core/echo", {}, "a"]] };
+  const busy = app.inject({ method: "POST", url: "/jmap", payload });
+  await began;
+  try {
+    expect((await app.inject({ method: "POST", url: "/jmap", payload })).statusCode).toBe(429);
+    expect((await app.inject({ url: "/jmap/session" })).statusCode).toBe(200);
+  } finally { release(); await busy; }
+  expect((await app.inject({ method: "POST", url: "/jmap/", payload: { methodCalls: [["Email/get", { ids: ["a", "b"] }, "x"]] } })).statusCode).toBe(400);
+  expect((await app.inject({ method: "POST", url: "/api/login/" })).statusCode).toBe(403);
   await app.close();
 });

@@ -3,7 +3,7 @@ import type { Credentials } from "../auth/credentials.js";
 import type { AppConfig } from "../util/config.js";
 import { resolveProvider } from "../auth/providers.js";
 import { openCredentials } from "../auth/credentials.js";
-import { openImap } from "./client.js";
+import { isImapConnectionFailure, openImap } from "./client.js";
 import type { Store, AccountRow } from "../state/store.js";
 import { log } from "../util/log.js";
 
@@ -14,6 +14,7 @@ interface PoolEntry {
   // per socket, so handing one connection to two concurrent callers would
   // queue them behind each other — exactly what the pool exists to avoid.
   busy: boolean;
+  idleTimer?: ReturnType<typeof setTimeout>;
 }
 
 // Skip the sanity-NOOP if the connection was used within this window.
@@ -22,6 +23,7 @@ interface PoolEntry {
 // Most servers don't drop idle TCP for tens of seconds, so we only NOOP after
 // a meaningful idle gap.
 const NOOP_FRESHNESS_MS = 30_000;
+const IDLE_RETIRE_MS = 45_000;
 
 // Two connection roles per account:
 //   - "interactive": JMAP method calls (the latency-sensitive path).
@@ -68,12 +70,20 @@ export class ImapPool {
     account: AccountRow,
     role: PoolRole,
     fn: (client: ImapFlow) => Promise<T>,
+    retryRead = false,
   ): Promise<T> {
-    const lease = await this.acquire(account, role);
-    try {
-      return await fn(lease.client);
-    } finally {
-      lease.release();
+    for (let attempt = 0; ; attempt++) {
+      const lease = await this.acquire(account, role);
+      try {
+        return await fn(lease.client);
+      } catch (error) {
+        // Reads can safely resume on a fresh socket after a WAN change.
+        // Mutations and submissions must never be replayed automatically.
+        if (!retryRead || attempt !== 0 || !isImapConnectionFailure(error)) throw error;
+        lease.client.close();
+      } finally {
+        lease.release();
+      }
     }
   }
 
@@ -113,6 +123,7 @@ export class ImapPool {
         continue;
       }
       entry.busy = true;
+      clearTimeout(entry.idleTimer);
       const idleMs = Date.now() - entry.lastUsed;
       entry.lastUsed = Date.now();
       if (idleMs < NOOP_FRESHNESS_MS) return entry;
@@ -175,6 +186,7 @@ export class ImapPool {
         // A caller that killed the socket (or found it dead) must not leave a
         // corpse in the pool for the next borrower to trip over.
         if (!entry.client.usable) this.drop(key, entry);
+        else this.retireWhenIdle(key, entry);
         this.wake(key);
       },
     };
@@ -213,12 +225,14 @@ export class ImapPool {
 
   private attach(account: AccountRow, key: string, entry: PoolEntry): void {
     entry.client.on("close", () => {
+      if (!this.entries.get(key)?.includes(entry)) return;
       log.warn({ account: account.slug, key }, "imap connection closed");
       this.drop(key, entry);
       // A slot just opened up, so let a parked caller dial a replacement.
       this.wake(key);
     });
     entry.client.on("error", (err: Error) => {
+      if (!this.entries.get(key)?.includes(entry)) return;
       log.warn({ account: account.slug, key, err: err.message }, "imap connection error");
       this.drop(key, entry);
       this.wake(key);
@@ -226,6 +240,17 @@ export class ImapPool {
     const list = this.entries.get(key) ?? [];
     list.push(entry);
     this.entries.set(key, list);
+    if (!entry.busy) this.retireWhenIdle(key, entry);
+  }
+
+  private retireWhenIdle(key: string, entry: PoolEntry): void {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = setTimeout(() => {
+      if (entry.busy) return;
+      this.drop(key, entry);
+      this.wake(key);
+    }, IDLE_RETIRE_MS);
+    entry.idleTimer.unref();
   }
 
   private drop(key: string, entry: PoolEntry): void {
@@ -234,9 +259,10 @@ export class ImapPool {
     const i = list.indexOf(entry);
     if (i >= 0) {
       list.splice(i, 1);
+      clearTimeout(entry.idleTimer);
+      if (list.length === 0) this.entries.delete(key);
       entry.client.close();
     }
-    if (list.length === 0) this.entries.delete(key);
   }
 
   async closeAll(): Promise<void> {
@@ -244,6 +270,7 @@ export class ImapPool {
     // Logout emits close, which mutates the pool. Iterate a snapshot so no
     // socket is skipped when the array shrinks under the loop.
     const all = [...this.entries.values()].flat();
+    for (const entry of all) clearTimeout(entry.idleTimer);
     await Promise.allSettled(all.map(async e => {
       try { await e.client.logout(); }
       finally { e.client.close(); }

@@ -79,7 +79,7 @@ describe("legacy method binding", () => {
     const ctx = { account, store, pool: { withConnection } } as unknown as LegacyContext;
     try {
       const result = await dispatch({ using: [MAIL], methodCalls: [["Mailbox/get", { accountId: "7" }, "m"]] }, context(makeLegacyMethods(ctx)));
-      expect(withConnection).toHaveBeenCalledWith(account, "interactive", expect.any(Function));
+      expect(withConnection).toHaveBeenCalledWith(account, "interactive", expect.any(Function), true);
       expect(get).toHaveBeenCalledWith({ accountId: "7" }, { account, client, store });
       expect(result.methodResponses[0]).toEqual(["Mailbox/get", { accountId: "7", state: "m1", list: [], notFound: [] }, "m"]);
     } finally {

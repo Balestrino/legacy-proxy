@@ -18,7 +18,7 @@ import { KNOWN_CAPABILITIES } from "./jmap/capabilities.js";
 import { dispatch, type RequestEnvelope } from "./jmap/router.js";
 import { makeLegacyMethods } from "./backends/legacy.js";
 import { EventSourceHub } from "./jmap/eventsource.js";
-import { imapErrorDetails, openImap } from "./imap/client.js";
+import { imapErrorDetails, isImapTemporaryFailure, openImap } from "./imap/client.js";
 import { PushDispatcher } from "./push/dispatcher.js";
 import { PushIdleManager } from "./push/idle.js";
 
@@ -62,7 +62,7 @@ const app = Fastify({
   // Fastify's default cap of 100 characters answers longer ones with a 404,
   // which a client shows as an empty attached message; percent-encoding
   // triples non-ASCII names, so leave room for a 255-byte name.
-  routerOptions: { maxParamLength: 1024 },
+  routerOptions: { maxParamLength: 1024, ignoreTrailingSlash: true },
 });
 
 installPilotGuards(app, cfg);
@@ -234,6 +234,7 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
     } catch {
       return reply.code(404).send({ error: "blob not found" });
     }
+    if (emailParts.accountIdx !== account.id) return reply.code(404).send({ error: "blob not found" });
     const mbox = store
       .prep(`SELECT id,name FROM mailbox WHERE id = ? AND account_id = ?`)
       .get(emailParts.mailboxIdx, account.id) as { id: number; name: string } | undefined;
@@ -264,16 +265,21 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
     // route returns.
     const lease = await pool.acquire(account, "bulk");
     const client = lease.client;
-    const lock = await client.getMailboxLock(mbox.name);
+    let lock: { release: () => void } | undefined;
     let released = false;
     const release = () => {
       if (released) return;
       released = true;
-      lock.release();
+      lock?.release();
       lease.release();
     };
 
     try {
+      lock = await client.getMailboxLock(mbox.name);
+      if (!client.mailbox || Number(client.mailbox.uidValidity) !== emailParts.uidvalidity) {
+        release();
+        return reply.code(404).send({ error: "blob not found" });
+      }
       const dl = await client.download(
         `${emailParts.uid}`,
         parsed.partId ?? undefined,
@@ -320,7 +326,6 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
       });
 
       pipeline(source, tee, (err) => {
-        release();
         if (err) {
           // Either IMAP failed mid-literal or the HTTP client hung up while
           // the server was still writing one. Either way this connection is
@@ -328,8 +333,10 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
           // it; the pool dials a fresh one on the next request.
           log.warn({ err: err.message }, "download stream aborted; recycling connection");
           client.close();
+          release();
           return;
         }
+        release();
         if (!collected) return;
         try {
           store.putCachedBlob({
@@ -350,6 +357,7 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
       reply.header("Content-Disposition", `attachment; filename="${encodeURIComponent(req.params.name)}"`);
       return reply.send(tee);
     } catch (e) {
+      client.close();
       release();
       log.error(
         { mailbox: mbox.name, uid: emailParts.uid, partId: parsed.partId ?? null, ...imapErrorDetails(e) },
@@ -481,8 +489,7 @@ async function authn(req: {
         probe = await openImap({ provider, creds });
         if (pilotEnabled()) authFailures.finish(username.toLowerCase(), true);
       } catch (e) {
-        const responseText = (e as { responseText?: string }).responseText ?? "";
-        if (/maximum number of connections|too many connections|temporarily unavailable/i.test(responseText)) {
+        if (isImapTemporaryFailure(e)) {
           if (pilotEnabled()) authFailures.finish(username.toLowerCase(), null);
           log.warn({ provider: providerName, ...imapErrorDetails(e) }, "IMAP authentication temporarily unavailable");
           throw Object.assign(new Error("Mail provider temporarily unavailable; retry shortly"), { statusCode: 503 });

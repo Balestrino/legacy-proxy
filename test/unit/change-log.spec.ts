@@ -29,3 +29,41 @@ it("cannot replay a period that contains an unlogged state move", () => {
   expect(store.entriesSince(1, "email", s0, s2)).toBeNull();
   expect(store.entriesSince(1, "email", s1, s2)).toEqual([{ state: s2, action: "created", id: "b" }]);
 });
+
+it("replays complete changes after reopening the store", () => {
+  const before = store.recordChanges(1, "email", { created: ["a"] });
+  const current = store.recordChanges(1, "email", { updated: ["a"], created: ["b"] });
+  store.close();
+  store = new Store(dir);
+  expect(store.entriesSince(1, "email", before, current)).toEqual([
+    { state: current, action: "created", id: "b" },
+    { state: current, action: "updated", id: "a" },
+  ]);
+});
+
+it("does not replay a partially retained mutation", () => {
+  const first = store.recordChanges(1, "email", { created: Array.from({ length: 1024 }, (_, i) => `a${i}`) });
+  const current = store.recordChanges(1, "email", { created: ["new"] });
+  expect(store.entriesSince(1, "email", 0, current)).toBeNull();
+  expect(store.entriesSince(1, "email", first, current)).toEqual([{ state: current, action: "created", id: "new" }]);
+});
+
+it("preserves an unlogged gap across restart without hiding later changes", () => {
+  store.recordChanges(1, "email", { created: ["old"] });
+  const gap = store.bumpState(1, "email");
+  const current = store.recordChanges(1, "email", { created: ["new"] });
+  store.close();
+  store = new Store(dir);
+  expect(store.entriesSince(1, "email", gap - 1, current)).toBeNull();
+  expect(store.entriesSince(1, "email", gap, current)).toEqual([{ state: current, action: "created", id: "new" }]);
+});
+
+it("refuses a diff across counters advanced by an older proxy", () => {
+  const before = store.recordChanges(1, "email", { created: ["a"] });
+  store.prep(`UPDATE state_log SET state = state + 2 WHERE account_id = 1 AND kind = 'email'`).run();
+  const gap = store.getState(1, "email");
+  expect(store.entriesSince(1, "email", before, gap)).toBeNull();
+  const current = store.recordChanges(1, "email", { created: ["b"] });
+  expect(store.entriesSince(1, "email", before, current)).toBeNull();
+  expect(store.entriesSince(1, "email", gap, current)).toEqual([{ state: current, action: "created", id: "b" }]);
+});
