@@ -10,7 +10,7 @@ import path from "node:path";
 import type { ImapFlow } from "imapflow";
 import { Store, type AccountRow } from "../../src/state/store.js";
 import {
-  emailQuery, FOLDER_COUNT_MAX_AGE_MS, invalidateFolderCounts, updatedLabelKeywords,
+  emailQuery, FOLDER_COUNT_MAX_AGE_MS, FOLDER_COUNT_RECENT_MS, invalidateFolderCounts, updatedLabelKeywords,
 } from "../../src/jmap/methods/email.js";
 import { listMailboxes } from "../../src/jmap/methods/mailbox.js";
 
@@ -32,7 +32,13 @@ type Message = { uid: number; flags: string[] };
 type Folder = { uidValidity: bigint; messages: Message[]; modseq?: bigint };
 
 function fakeServer(folders: Record<string, Folder>, condstore: boolean) {
-  const log = { selects: [] as string[], statusItems: [] as string[] };
+  const log = {
+    selects: [] as string[], statusItems: [] as string[], noops: 0,
+    // Every UID SEARCH that reaches the server, as "folder keyword[ unseen]".
+    searches: [] as string[],
+    // Called with the same text before the search answers; may throw.
+    onSearch: undefined as ((search: string) => void) | undefined,
+  };
   // Like imapflow, one folder at a time: the next lock waits for the release.
   let held: Promise<void> = Promise.resolve();
   const client = {
@@ -60,14 +66,18 @@ function fakeServer(folders: Record<string, Folder>, condstore: boolean) {
       client.mailbox = { path: p, exists: f.messages.length, uidValidity: f.uidValidity, highestModseq: f.modseq };
       return { release };
     },
-    noop: async () => {},
+    noop: async () => { log.noops += 1; },
     fetch: async function* (range: string) {
       const f = folders[(client.mailbox as { path: string }).path]!;
       const listed = new Set(String(range).split(",").map(Number));
       for (const m of f.messages) if (listed.has(m.uid)) yield { uid: m.uid, envelope: {}, internalDate: new Date(m.uid * 1000) };
     },
     search: async (q: { keyword?: string; unseen?: boolean; seen?: boolean }) => {
-      const f = folders[(client.mailbox as { path: string }).path]!;
+      const open = (client.mailbox as { path: string }).path;
+      const f = folders[open]!;
+      const search = `${open} ${q.keyword}${q.unseen || q.seen === false ? " unseen" : ""}`;
+      log.searches.push(search);
+      log.onSearch?.(search);
       return f.messages
         .filter((m) => (!q.keyword || m.flags.includes(q.keyword)) && (!(q.unseen || q.seen === false) || !m.flags.includes("\\Seen")))
         .map((m) => m.uid);
@@ -91,13 +101,14 @@ async function setup(folders: Record<string, Folder>, kind = "gmail", condstore 
   const ctx = { account: account as AccountRow, client, store } as unknown as Parameters<typeof emailQuery>[1];
   const count = async (label: string, unread = false) => {
     log.selects = [];
+    log.searches = [];
     const filter = unread
       ? { operator: "AND" as const, conditions: [{ hasKeyword: `$label:${label}` }, { notKeyword: "$seen" }] }
       : { hasKeyword: `$label:${label}` };
     const result = await emailQuery({ accountId: String(account.id), filter, limit: 1, calculateTotal: true }, ctx);
     return { total: result.total, searched: [...log.selects].sort() };
   };
-  return { log, account, ctx, relist, count };
+  return { log, account, ctx, client, relist, count };
 }
 
 // Gmail: every folder reports the same account-wide HIGHESTMODSEQ.
@@ -191,6 +202,156 @@ describe("tag counts kept per folder (Gmail)", () => {
   });
 });
 
+// One page load asks for every counter in a row, and a folder that changed is
+// stale for all of them. The counter that selects it searches it for the others.
+describe("tag counts refreshed together while a folder is selected (Gmail)", () => {
+  // Three counters kept, then one new message with both labels in INBOX and All Mail.
+  async function threeCountersThenMail() {
+    const folders = gmailFolders();
+    const s = await setup(folders);
+    const arrive = async () => {
+      const uid = folders.INBOX!.messages.length + 1;
+      folders.INBOX!.messages.push({ uid, flags: ["$label:a", "$label:b"] });
+      folders["[Gmail]/All Mail"]!.messages.push({ uid: uid + 100, flags: ["$label:a", "$label:b"] });
+      touchAccount(folders);
+      await s.relist();
+    };
+    return { ...s, folders, arrive };
+  }
+  const changed = ["INBOX", "[Gmail]/All Mail"];
+
+  it("selects each changed folder once for all the kept counters", async () => {
+    const { count, arrive, log } = await threeCountersThenMail();
+    await count("a"); await count("a", true); await count("b");
+    await arrive();
+    expect(await count("a")).toEqual({ total: 6, searched: changed });
+    // One SELECT per folder, and in it one search per kept counter.
+    expect([...log.searches].sort()).toEqual([
+      "INBOX $label:a", "INBOX $label:a unseen", "INBOX $label:b",
+      "[Gmail]/All Mail $label:a", "[Gmail]/All Mail $label:a unseen", "[Gmail]/All Mail $label:b",
+    ]);
+    expect(await count("a", true)).toEqual({ total: 4, searched: [] });
+    expect(await count("b")).toEqual({ total: 5, searched: [] });
+    expect(log.searches).toEqual([]);
+    // Whichever counter comes first does the work.
+    await arrive();
+    expect(await count("b")).toEqual({ total: 7, searched: changed });
+    expect(await count("a")).toEqual({ total: 8, searched: [] });
+    expect(await count("a", true)).toEqual({ total: 6, searched: [] });
+  });
+
+  it("gives a refreshed counter the same ids its own search returns", async () => {
+    const { ctx, account, count, arrive } = await threeCountersThenMail();
+    const ids = async () => (await emailQuery({
+      accountId: String(account.id), filter: { hasKeyword: "$label:b" }, limit: 1, calculateTotal: true,
+    }, ctx)).ids;
+    await count("a"); await count("b");
+    await arrive();
+    await count("a");                                // refreshes the counter of b
+    const refreshed = await ids();
+    invalidateFolderCounts(account.id);
+    expect((await count("b")).searched).toEqual(["INBOX", "Work", "[Gmail]/All Mail"]);
+    expect(refreshed).toEqual(await ids());
+    expect(refreshed).toHaveLength(1);
+  });
+
+  it("leaves alone a counter nobody asked for lately", async () => {
+    const { count, arrive, relist } = await threeCountersThenMail();
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    await count("a"); await count("b");
+    now += FOLDER_COUNT_RECENT_MS + 1;
+    await relist();
+    expect(await count("a")).toEqual({ total: 4, searched: [] });        // a is in use, b is not
+    await arrive();
+    expect(await count("a")).toEqual({ total: 6, searched: changed });
+    expect(await count("b")).toEqual({ total: 5, searched: changed });
+    // Asked for again, b is refreshed with the others from now on.
+    now += FOLDER_COUNT_RECENT_MS - 1000;
+    await arrive();
+    expect(await count("a")).toEqual({ total: 8, searched: changed });
+    expect(await count("b")).toEqual({ total: 7, searched: [] });
+  });
+
+  it("does not take being refreshed for being asked for", async () => {
+    const { count, arrive } = await threeCountersThenMail();
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    await count("a"); await count("b");
+    now += FOLDER_COUNT_RECENT_MS - 1000;
+    await arrive();
+    expect(await count("a")).toEqual({ total: 6, searched: changed });   // refreshes b, last asked for at the start
+    now += 2000;
+    await arrive();
+    expect(await count("a")).toEqual({ total: 8, searched: changed });
+    expect(await count("b")).toEqual({ total: 7, searched: changed });
+  });
+
+  it("answers its own count when the search for another counter fails", async () => {
+    const { count, arrive, log } = await threeCountersThenMail();
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    // The unread counter is the one used last: it is refreshed first, b after it.
+    await count("a"); now += 1000; await count("b"); now += 1000; await count("a", true); now += 1000;
+    await arrive();
+    log.onSearch = (search) => { if (search === "INBOX $label:b") throw new Error("connection lost"); };
+    expect(await count("a")).toEqual({ total: 6, searched: changed });
+    log.onSearch = undefined;
+    expect(await count("a", true)).toEqual({ total: 4, searched: [] });
+    // b failed in INBOX only: searched there when asked for, kept from All Mail.
+    expect(await count("b")).toEqual({ total: 5, searched: ["INBOX"] });
+    expect(await count("b")).toEqual({ total: 5, searched: [] });
+  });
+
+  it("stops refreshing after a failure", async () => {
+    const { count, arrive, log } = await threeCountersThenMail();
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    await count("a"); now += 1000; await count("a", true); now += 1000; await count("b"); now += 1000;
+    await arrive();
+    log.onSearch = (search) => { if (search === "INBOX $label:b") throw new Error("connection lost"); };
+    expect(await count("a")).toEqual({ total: 6, searched: changed });
+    expect(log.searches.filter((x) => x.startsWith("INBOX"))).toEqual(["INBOX $label:a", "INBOX $label:b"]);
+    log.onSearch = undefined;
+    expect(await count("a", true)).toEqual({ total: 4, searched: ["INBOX"] });
+  });
+
+  // Email/set on another connection while this one searches: what a walk found
+  // before that may be out of date, for its own counter and for the others.
+  for (const [when, during, inboxSearches] of [
+    ["its own search", "INBOX $label:a", ["INBOX $label:a"]],
+    ["the search for another counter", "INBOX $label:a unseen", ["INBOX $label:a", "INBOX $label:a unseen"]],
+  ] as const) {
+    it(`stores nothing when the counts are invalidated during ${when}`, async () => {
+      const { count, arrive, log, account } = await threeCountersThenMail();
+      let now = 1_000_000;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      // The unread counter is the one used last: it is refreshed first, b after it.
+      await count("a"); now += 1000; await count("b"); now += 1000; await count("a", true); now += 1000;
+      await arrive();
+      // A label none of the kept counters carries: only walks in flight are affected.
+      log.onSearch = (search) => { if (search === during) invalidateFolderCounts(account.id, new Set(["$label:other"])); };
+      expect(await count("a")).toEqual({ total: 6, searched: changed });
+      // No search for another counter once the counts were invalidated.
+      expect(log.searches).toEqual([...inboxSearches, "[Gmail]/All Mail $label:a"]);
+      log.onSearch = undefined;
+      // That walk stored neither the unread counter, searched or not, nor its own.
+      expect(await count("a", true)).toEqual({ total: 4, searched: changed });
+      expect(await count("a")).toEqual({ total: 6, searched: changed });
+      expect(await count("b")).toEqual({ total: 5, searched: [] });
+    });
+  }
+
+  it("refreshes no counter that Email/set dropped", async () => {
+    const { count, arrive, account } = await threeCountersThenMail();
+    await count("a"); await count("b");
+    invalidateFolderCounts(account.id, new Set(["$label:b"]));
+    await arrive();
+    expect(await count("a")).toEqual({ total: 6, searched: changed });
+    expect(await count("b")).toEqual({ total: 5, searched: ["INBOX", "Work", "[Gmail]/All Mail"] });
+  });
+});
+
 describe("tag counts kept per folder (other servers)", () => {
   const folders = (): Record<string, Folder> => ({
     INBOX: { uidValidity: 7n, modseq: 40n, messages: [{ uid: 1, flags: ["$label:a"] }, { uid: 2, flags: [] }] },
@@ -206,6 +367,58 @@ describe("tag counts kept per folder (other servers)", () => {
     f.INBOX!.modseq! += 1n;
     await relist();
     expect(await count("a")).toEqual({ total: 3, searched: ["INBOX"] });
+  });
+
+  it("refreshes the other counters of a changed folder in the same SELECT", async () => {
+    const f = folders();
+    const { count, relist, log } = await setup(f, "imap");
+    await count("a"); await count("a", true);
+    f.INBOX!.messages[1]!.flags.push("$label:a");
+    f.INBOX!.modseq! += 1n;
+    await relist();
+    expect(await count("a")).toEqual({ total: 3, searched: ["INBOX"] });
+    expect(log.searches).toEqual(["INBOX $label:a", "INBOX $label:a unseen"]);
+    expect(await count("a", true)).toEqual({ total: 3, searched: [] });
+  });
+
+  it("brings a folder that was already open up to date once for the other counters", async () => {
+    const f = folders();
+    const { count, relist, log } = await setup(f, "imap");
+    await count("a"); await count("a", true); await count("b");
+    const label = async (uid: number) => {
+      f.INBOX!.messages[uid - 1]!.flags.push("$label:b");
+      f.INBOX!.modseq! += 1n;
+      await relist();
+    };
+    await label(1);
+    await count("a");                                // leaves INBOX open
+    await label(2);
+    log.noops = 0;
+    expect(await count("a")).toEqual({ total: 2, searched: ["INBOX"] });
+    expect(log.searches).toHaveLength(3);
+    expect(log.noops).toBe(2);                       // its own search, then one for the two others
+    expect(await count("b")).toEqual({ total: 2, searched: [] });
+  });
+
+  it("does the same on the connections of the pool", async () => {
+    const f = folders();
+    const { count, relist, ctx, client } = await setup(f, "imap");
+    let borrowed = 0;
+    (ctx as { pool?: unknown }).pool = {
+      withConnection: async (_account: unknown, role: string, fn: (c: ImapFlow) => Promise<unknown>) => {
+        expect(role).toBe("bulk");
+        borrowed += 1;
+        return fn(client);
+      },
+    };
+    await count("a"); await count("a", true);
+    expect(borrowed).toBe(4);
+    f.INBOX!.messages[1]!.flags.push("$label:a");
+    f.INBOX!.modseq! += 1n;
+    await relist();
+    expect(await count("a")).toEqual({ total: 3, searched: ["INBOX"] });
+    expect(await count("a", true)).toEqual({ total: 3, searched: [] });
+    expect(borrowed).toBe(5);
   });
 
   it("keeps nothing when the server has no CONDSTORE, and does not ask for HIGHESTMODSEQ", async () => {

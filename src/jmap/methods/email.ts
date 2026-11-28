@@ -131,26 +131,74 @@ interface FolderCountEntry {
   modseq?: string;
   labels: string[];
   storedAt: number;
+  /** Last time a query of its own read or stored it; a refresh by another counter does not count. */
+  lastUsed: number;
+  /** What it takes to search the folder again for this entry. */
+  scan: FolderScan;
 }
 const folderCounts = new Map<string, FolderCountEntry>();
 const folderCountGeneration = new Map<number, number>();
 export const FOLDER_COUNT_MAX_AGE_MS = 30 * 60_000;
 const FOLDER_COUNT_MAX = 2000;
 
+// The counters of one page load run one after another, and a folder that
+// changed is stale for all of them: each one paid its own SELECT of the same
+// folders (0.3-0.6 s each on a large Gmail folder, 14 counters times 3 folders
+// for one new message). The counter that selects a changed folder therefore
+// also searches it for the other kept counters while it is selected, so they
+// find their entry fresh. Only counters asked for in the last
+// FOLDER_COUNT_RECENT_MS: a tag that was removed stops costing searches.
+export const FOLDER_COUNT_RECENT_MS = 15 * 60_000;
+const FOLDER_COUNT_REFRESH_MAX = 64;
+
 function folderCountStamp(live: LiveMailboxStatus): string {
   return `${live.uidValidity}:${live.uidNext}:${live.messages}:${live.unseen ?? "?"}`;
+}
+
+function folderCountFresh(entry: FolderCountEntry, live: LiveMailboxStatus, gmail: boolean): boolean {
+  if (entry.modseq !== undefined && entry.modseq === live.highestModseq) return true;
+  return gmail && live.unseen !== undefined && entry.counts === folderCountStamp(live) &&
+    Date.now() - entry.storedAt < FOLDER_COUNT_MAX_AGE_MS;
 }
 
 function keptFolderCount(key: string, live: LiveMailboxStatus, gmail: boolean): SortableHit[] | undefined {
   const entry = folderCounts.get(key);
   if (!entry) return undefined;
-  if (entry.modseq !== undefined && entry.modseq === live.highestModseq) return entry.found;
-  if (
-    gmail && live.unseen !== undefined && entry.counts === folderCountStamp(live) &&
-    Date.now() - entry.storedAt < FOLDER_COUNT_MAX_AGE_MS
-  ) return entry.found;
+  if (folderCountFresh(entry, live, gmail)) {
+    entry.lastUsed = Date.now();
+    return entry.found;
+  }
   folderCounts.delete(key);
   return undefined;
+}
+
+function storeFolderCount(key: string, entry: FolderCountEntry): void {
+  folderCounts.delete(key);
+  folderCounts.set(key, entry);
+  // Map keeps insertion order: the oldest entries go first.
+  for (const k of folderCounts.keys()) {
+    if (folderCounts.size <= FOLDER_COUNT_MAX) break;
+    folderCounts.delete(k);
+  }
+}
+
+// The other kept counts of a folder (`prefix` is the start of their key) that
+// `live` shows stale and that were asked for lately, most recently used first.
+function staleFolderCounts(
+  prefix: string,
+  except: string,
+  live: LiveMailboxStatus,
+  gmail: boolean,
+): Array<[string, FolderCountEntry]> {
+  const now = Date.now();
+  const stale: Array<[string, FolderCountEntry]> = [];
+  for (const [k, entry] of folderCounts) {
+    if (
+      k !== except && k.startsWith(prefix) && now - entry.lastUsed < FOLDER_COUNT_RECENT_MS &&
+      !folderCountFresh(entry, live, gmail)
+    ) stale.push([k, entry]);
+  }
+  return stale.sort((a, b) => b[1].lastUsed - a[1].lastUsed).slice(0, FOLDER_COUNT_REFRESH_MAX);
 }
 
 function labelKeywords(filter: Filter, out: string[] = []): string[] {
@@ -688,6 +736,80 @@ async function emailQuerySingleMailboxFull(
   });
 }
 
+// What the search of one folder needs besides a connection that has the folder
+// selected. Deliberately not the request context: a kept tag count holds on to
+// this long after the request that made it.
+interface FolderScan {
+  store: Store;
+  accountId: number;
+  mailboxIdx: number;
+  /** From the mailbox table, for a connection that does not say the UIDVALIDITY of the open folder. */
+  uidvalidity: number;
+  filter: Filter;
+  searchFilter: ReturnType<typeof compileFilter>;
+  needsFetch: boolean;
+}
+
+// One folder's share of an account-wide query: the hits of `scan.filter` in the
+// folder selected on `client`, with what the cross-folder sort needs.
+async function searchSelectedFolder(client: ImapFlow, scan: FolderScan, wasOpen: boolean): Promise<SortableHit[]> {
+  const { store, accountId, mailboxIdx: idx, filter, needsFetch } = scan;
+  const found: SortableHit[] = [];
+  const status =
+    client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
+  const uidvalidity = Number(
+    (status as { uidValidity?: number | bigint } | null)?.uidValidity ?? scan.uidvalidity,
+  );
+
+  const cacheKey = searchCacheKey(accountId, idx, uidvalidity, filter);
+  const uids = await cachedSearch(client, store, accountId, cacheKey, scan.searchFilter, wasOpen);
+  if (uids.length === 0) return found;
+
+  // Cross-folder merge needs receivedAt for every hit. Prefer the
+  // cached internaldate (populated by the thread scan and Email/get) —
+  // for warm accounts this drops the FETCH entirely. Sorts on other
+  // properties still need the live envelope/size/flags FETCH.
+  const meta = new Map<
+    number,
+    { size?: number; from?: string; to?: string; subject?: string; sentAt?: number; receivedAt?: number; flags?: Set<string> }
+  >();
+  let toFetch = uids;
+  if (!needsFetch) {
+    const cachedRows = store.getEmailCacheRows(accountId, idx, uidvalidity, uids);
+    toFetch = [];
+    for (const uid of uids) {
+      const row = cachedRows.get(uid);
+      if (row && row.internaldate > 0) meta.set(uid, { receivedAt: row.internaldate });
+      else toFetch.push(uid);
+    }
+  }
+  if (toFetch.length > 0) {
+    const fetched = await fetchSortMetadata(client, toFetch, needsFetch);
+    for (const [uid, m2] of fetched) meta.set(uid, m2);
+    if (!needsFetch) {
+      // Remember the dates so the next account-wide query is FETCH-free.
+      const upserts: EmailCacheUpsert[] = [];
+      for (const [uid, m2] of fetched) {
+        if (m2.receivedAt) {
+          upserts.push({
+            accountId,
+            mailboxId: idx,
+            uidvalidity,
+            uid,
+            internaldate: m2.receivedAt,
+          });
+        }
+      }
+      store.upsertEmailCacheRows(upserts);
+    }
+  }
+  for (const uid of uids) {
+    const m2 = meta.get(uid);
+    found.push({ mailboxIdx: idx, uidvalidity, uid, ...m2 });
+  }
+  return found;
+}
+
 // Account-wide Email/query. Spec-compliant fallback for clients that don't pin
 // a mailbox; the IMAP SEARCH happens once per folder. Slow on large accounts,
 // but the fast path remains pinned-mailbox queries that share the cache.
@@ -762,68 +884,23 @@ async function emailQueryAccountWideFull(
     targets.push({ idx, row });
   }
 
-  const scanFolder = async (idx: number, row: MboxRow, client: ImapFlow): Promise<SortableHit[]> => {
-    const found: SortableHit[] = [];
+  const scanFolder = async (
+    scan: FolderScan,
+    row: MboxRow,
+    client: ImapFlow,
+    whileSelected?: (client: ImapFlow, wasOpen: boolean) => Promise<void>,
+  ): Promise<SortableHit[]> => {
     const wasOpen = isOpen(client, row.name);
-    await withMailbox(client, row.name, async () => {
-      const status =
-        client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
-      const uidvalidity = Number(
-        (status as { uidValidity?: number | bigint } | null)?.uidValidity ?? row.uidvalidity,
-      );
-
-      const cacheKey = searchCacheKey(ctx.account.id, idx, uidvalidity, filter);
-      const uids = await cachedSearch(client, ctx.store, ctx.account.id, cacheKey, searchFilter, wasOpen);
-      if (uids.length === 0) return;
-
-      // Cross-folder merge needs receivedAt for every hit. Prefer the
-      // cached internaldate (populated by the thread scan and Email/get) —
-      // for warm accounts this drops the FETCH entirely. Sorts on other
-      // properties still need the live envelope/size/flags FETCH.
-      const meta = new Map<
-        number,
-        { size?: number; from?: string; to?: string; subject?: string; sentAt?: number; receivedAt?: number; flags?: Set<string> }
-      >();
-      let toFetch = uids;
-      if (!needsFetch) {
-        const cachedRows = ctx.store.getEmailCacheRows(ctx.account.id, idx, uidvalidity, uids);
-        toFetch = [];
-        for (const uid of uids) {
-          const row = cachedRows.get(uid);
-          if (row && row.internaldate > 0) meta.set(uid, { receivedAt: row.internaldate });
-          else toFetch.push(uid);
-        }
-      }
-      if (toFetch.length > 0) {
-        const fetched = await fetchSortMetadata(client, toFetch, needsFetch);
-        for (const [uid, m2] of fetched) meta.set(uid, m2);
-        if (!needsFetch) {
-          // Remember the dates so the next account-wide query is FETCH-free.
-          const upserts: EmailCacheUpsert[] = [];
-          for (const [uid, m2] of fetched) {
-            if (m2.receivedAt) {
-              upserts.push({
-                accountId: ctx.account.id,
-                mailboxId: idx,
-                uidvalidity,
-                uid,
-                internaldate: m2.receivedAt,
-              });
-            }
-          }
-          ctx.store.upsertEmailCacheRows(upserts);
-        }
-      }
-      for (const uid of uids) {
-        const m2 = meta.get(uid);
-        found.push({ mailboxIdx: idx, uidvalidity, uid, ...m2 });
-      }
+    return withMailbox(client, row.name, async () => {
+      const found = await searchSelectedFolder(client, scan, wasOpen);
+      if (whileSelected) await whileSelected(client, wasOpen);
+      return found;
     });
-    return found;
   };
 
   const gmail = ctx.account.kind === "gmail";
   const generation = folderCountGeneration.get(ctx.account.id) ?? 0;
+  const sameGeneration = (): boolean => (folderCountGeneration.get(ctx.account.id) ?? 0) === generation;
   const perFolder = await mapWithConcurrency(targets, ACCOUNT_SCAN_CONCURRENCY, async (t) => {
     // Tag counters: the folder as LIST-STATUS last saw it decides whether the
     // hits kept from an earlier request still stand. The stamp is taken before
@@ -836,28 +913,60 @@ async function emailQueryAccountWideFull(
       const kept = keptFolderCount(key, live, gmail);
       if (kept) return kept;
     }
+    const keep = key && live && (live.highestModseq !== undefined || (gmail && live.unseen !== undefined))
+      ? { key, live }
+      : undefined;
+    const scan: FolderScan = {
+      store: ctx.store, accountId: ctx.account.id, mailboxIdx: t.idx, uidvalidity: t.row.uidvalidity,
+      filter, searchFilter, needsFetch,
+    };
+    // The folder had to be selected: search it for the other stale counters
+    // too (see FOLDER_COUNT_RECENT_MS). What they get is what their own query
+    // would have found now, under the stamp this query uses. A failure here
+    // must not cost this query its answer: the entry that failed is dropped,
+    // to be searched when it is asked for, and the rest is left for later,
+    // since on a broken connection every further attempt can wait for a timeout.
+    const refreshed: Array<{ key: string; entry: FolderCountEntry; found: SortableHit[] }> = [];
+    const refreshOthers = keep && (async (client: ImapFlow, wasOpen: boolean): Promise<void> => {
+      // The start of searchCacheKey: account, folder and UIDVALIDITY.
+      const prefix = `${ctx.account.id}|${t.idx}|${keep.live.uidValidity}|`;
+      // A folder that was already open may not have been brought up to date:
+      // this query's own search can have come from the search cache.
+      let synced = !wasOpen;
+      for (const [k, entry] of staleFolderCounts(prefix, keep.key, keep.live, gmail)) {
+        if (!sameGeneration()) return;
+        try {
+          if (!synced) await client.noop();
+          synced = true;
+          refreshed.push({ key: k, entry, found: await searchSelectedFolder(client, entry.scan, false) });
+        } catch (e) {
+          if (folderCounts.get(k) === entry) folderCounts.delete(k);
+          log.warn(
+            { mailbox: t.row.name, err: (e as Error).message },
+            "tag counts: refreshing the other counters of a folder failed",
+          );
+          return;
+        }
+      }
+    });
     try {
       // Gmail draft markers need only one folder. Use the connection
       // already held by this request so an account-wide index scan on
       // the bulk connection cannot also occupy an interactive slot.
       const found = !ctx.pool || gmailDraftsId !== undefined
-        ? await scanFolder(t.idx, t.row, ctx.client)
+        ? await scanFolder(scan, t.row, ctx.client, refreshOthers)
         : await ctx.pool.withConnection(ctx.account, "bulk", (client) =>
-            scanFolder(t.idx, t.row, client),
+            scanFolder(scan, t.row, client, refreshOthers),
           );
-      if (
-        key && live && (live.highestModseq !== undefined || (gmail && live.unseen !== undefined)) &&
-        (folderCountGeneration.get(ctx.account.id) ?? 0) === generation
-      ) {
-        folderCounts.delete(key);
-        folderCounts.set(key, {
-          found, counts: folderCountStamp(live), modseq: live.highestModseq,
-          labels: labelKeywords(filter), storedAt: Date.now(),
-        });
-        // Map keeps insertion order: the oldest entries go first.
-        for (const k of folderCounts.keys()) {
-          if (folderCounts.size <= FOLDER_COUNT_MAX) break;
-          folderCounts.delete(k);
+      if (keep && sameGeneration()) {
+        const now = Date.now();
+        const stamp = { counts: folderCountStamp(keep.live), modseq: keep.live.highestModseq, storedAt: now };
+        storeFolderCount(keep.key, { found, ...stamp, labels: labelKeywords(filter), lastUsed: now, scan });
+        for (const other of refreshed) {
+          // Not if its own query read or replaced it meanwhile: that one has newer hits.
+          if (folderCounts.get(other.key) === other.entry) {
+            storeFolderCount(other.key, { ...other.entry, found: other.found, ...stamp });
+          }
         }
       }
       return found;
