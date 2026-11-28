@@ -131,8 +131,10 @@ async function syncMailboxScan(
 
   // Reconcile expunges (and self-heal any cache gaps): only when the row
   // count disagrees with EXISTS, ask the server for the live UID set.
-  const cachedUids = store.getEmailCacheUids(account.id, mailboxId);
-  if (cachedUids.length !== exists) {
+  // Count first: the UID list of a large folder is only worth loading when
+  // there is something to reconcile.
+  if (store.countEmailCacheRows(account.id, mailboxId) !== exists) {
+    const cachedUids = store.getEmailCacheUids(account.id, mailboxId);
     const searchResult = exists > 0 ? await client.search({ all: true }, { uid: true }) : [];
     const live = new Set(Array.isArray(searchResult) ? (searchResult as number[]) : []);
     const stale = cachedUids.filter((uid) => !live.has(uid));
@@ -307,6 +309,121 @@ export async function buildThreadIndex(
   return index;
 }
 
+// emailId -> threadId without the account-wide index.
+//
+// buildThreadIndex materialises every cached row of the account in memory. On
+// a large mailbox (480,000 rows here) that is several seconds during which the
+// process answers nothing, and the result only lives for INDEX_TTL_MS. A
+// message list needs the threads of one folder, and Thread/changes those of a
+// handful of emails, so read exactly that from the cache table: the first
+// lookups in a folder are single-row reads, and a folder that keeps being
+// asked about is loaded once (primary-key range, no sort).
+const POINT_LOOKUPS_PER_FOLDER = 64;
+
+// A loaded folder is kept until its scan row moves. Thread ids never change
+// for a UID, and every arrival or expunge the scan sees rewrites that row, so
+// a kept entry is never wrong, at worst incomplete (see the miss handling in
+// cachedThreadLookup). A few folders only: the largest one here is 250,000
+// entries.
+const FOLDER_THREADS_KEPT = 4;
+const folderThreads = new Map<string, { stamp: string; byUid: Map<number, string> }>();
+
+function loadFolderThreads(
+  store: Store,
+  accountId: number,
+  mailboxIdx: number,
+  uidvalidity: number,
+): Map<number, string> {
+  const key = `${accountId}:${mailboxIdx}:${uidvalidity}`;
+  const scan = store.getMailboxScan(accountId, mailboxIdx);
+  const stamp = scan ? `${scan.uidvalidity}:${scan.uidnext}:${scan.messages}:${scan.scanned_at}` : null;
+  const kept = folderThreads.get(key);
+  if (kept && stamp !== null && kept.stamp === stamp) {
+    folderThreads.delete(key);          // most recently used last
+    folderThreads.set(key, kept);
+    return kept.byUid;
+  }
+  folderThreads.delete(key);
+  const byUid = store.getThreadIdsByUid(accountId, mailboxIdx, uidvalidity);
+  if (stamp !== null) {
+    folderThreads.set(key, { stamp, byUid });
+    while (folderThreads.size > FOLDER_THREADS_KEPT) {
+      folderThreads.delete(folderThreads.keys().next().value as string);
+    }
+  }
+  return byUid;
+}
+
+export function cachedThreadLookup(
+  store: Store,
+  accountId: number,
+): (emailId: string) => string | undefined {
+  const folders = new Map<string, { asked: number; all: Map<number, string> | null }>();
+  return (emailId) => {
+    let parts;
+    try { parts = decodeEmailId(emailId); } catch { return undefined; }
+    if (parts.accountIdx !== accountId) return undefined;
+    const key = `${parts.mailboxIdx}:${parts.uidvalidity}`;
+    let folder = folders.get(key);
+    if (!folder) {
+      folder = { asked: 0, all: null };
+      folders.set(key, folder);
+    }
+    if (!folder.all && ++folder.asked > POINT_LOOKUPS_PER_FOLDER) {
+      folder.all = loadFolderThreads(store, accountId, parts.mailboxIdx, parts.uidvalidity);
+    }
+    // A kept folder can lack a row that Email/get cached after it was loaded
+    // (that path writes thread ids too, without touching the scan row), so a
+    // miss is settled by the table.
+    return folder.all?.get(parts.uid)
+      ?? store.getThreadId(accountId, parts.mailboxIdx, parts.uidvalidity, parts.uid);
+  };
+}
+
+// Same freshness as buildThreadIndex (the folder scan is brought up to date
+// first), without building the index.
+export async function threadLookup(ctx: ThreadCtx): Promise<(emailId: string) => string | undefined> {
+  await refreshThreadScan(ctx, false);
+  return cachedThreadLookup(ctx.store, ctx.account.id);
+}
+
+// Thread ids for a message list of ONE folder.
+//
+// A thread id is derived from the message's own headers, so collapsing a
+// folder's list needs that folder's rows and nothing else. The account-wide
+// scan behind threadLookup starts with a LIST-STATUS of every folder, which
+// Gmail answers in one to three seconds; here the folder is already selected
+// by the search that produced the list, so "did anything arrive" is a
+// comparison with no round trip, and new mail costs one header FETCH of the
+// new UIDs. Membership across folders (Thread/get) keeps its own refresh.
+//
+// A folder that was never scanned, or whose UIDVALIDITY changed, still takes
+// the full scan: its first header walk belongs on the bulk connection.
+export async function folderThreadLookup(
+  ctx: ThreadCtx,
+  client: ImapFlow,
+  mailboxIdx: number,
+  mailboxName: string,
+): Promise<(emailId: string) => string | undefined> {
+  const scan = ctx.store.getMailboxScan(ctx.account.id, mailboxIdx);
+  let synced = false;
+  if (scan) {
+    try {
+      await withMailbox(client, mailboxName, async () => {
+        const mb = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
+        const uidvalidity = Number((mb as { uidValidity?: number | bigint } | null)?.uidValidity ?? 0);
+        if (!mb || uidvalidity !== scan.uidvalidity) return;
+        await syncMailboxScan(client, ctx.account, mailboxIdx, ctx.store);
+        synced = true;
+      });
+    } catch (e) {
+      log.warn({ mailbox: mailboxName, err: (e as Error).message }, "folder thread sync failed, using the full scan");
+    }
+  }
+  if (!synced) return threadLookup(ctx);
+  return cachedThreadLookup(ctx.store, ctx.account.id);
+}
+
 function addThreadMember(
   members: Map<string, string[]>,
   accountId: number,
@@ -426,7 +543,7 @@ export async function threadChanges(
   const entries = ctx.store.entriesSince(ctx.account.id, "email", decoded, currentNumeric);
   if (!entries) throw cannotCalculateChanges();
 
-  const idx = await buildThreadIndex(ctx);
+  const threadOf = await threadLookup(ctx);
   const created = new Set<string>();
   const updated = new Set<string>();
   const destroyed = new Set<string>();
@@ -437,7 +554,7 @@ export async function threadChanges(
   // in this window; otherwise it's updated.
   const threadsTouched = new Map<string, { hadCreate: boolean; hadDestroy: boolean }>();
   for (const e of entries) {
-    let tid = idx.byEmail.get(e.id);
+    let tid = threadOf(e.id);
     if (!tid) {
       // Email destroyed and no longer in the index — fall back to using its
       // own id as the thread id (matches the degenerate single-message
@@ -449,8 +566,9 @@ export async function threadChanges(
     if (e.action === "destroyed") t.hadDestroy = true;
     threadsTouched.set(tid, t);
   }
+  const liveCounts = ctx.store.countThreadMembers(ctx.account.id, [...threadsTouched.keys()]);
   for (const [tid, t] of threadsTouched) {
-    const liveCount = idx.members.get(tid)?.length ?? 0;
+    const liveCount = liveCounts.get(tid) ?? 0;
     if (liveCount === 0 && t.hadDestroy) destroyed.add(tid);
     else if (t.hadCreate && liveCount > 0) {
       // If we logged a `created` and the thread now exists, treat it as a

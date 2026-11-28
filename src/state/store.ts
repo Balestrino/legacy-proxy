@@ -1082,6 +1082,49 @@ export class Store {
     return rows.map((r) => r.uid);
   }
 
+  countEmailCacheRows(accountId: number, mailboxId: number): number {
+    const row = this.prep(`SELECT COUNT(*) AS n FROM email_cache WHERE account_id = ? AND mailbox_id = ?`)
+      .get(accountId, mailboxId) as { n: number };
+    return row.n;
+  }
+
+  // uid -> thread id for one folder, straight off the primary key (no sort).
+  getThreadIdsByUid(accountId: number, mailboxId: number, uidvalidity: number): Map<number, string> {
+    const out = new Map<number, string>();
+    const rows = this.prep(
+        `SELECT uid, thread_id FROM email_cache
+         WHERE account_id = ? AND mailbox_id = ? AND uidvalidity = ? AND thread_id IS NOT NULL`,
+      )
+      .raw()
+      .iterate(accountId, mailboxId, uidvalidity) as Iterable<[number, string]>;
+    for (const [uid, threadId] of rows) out.set(uid, threadId);
+    return out;
+  }
+
+  getThreadId(accountId: number, mailboxId: number, uidvalidity: number, uid: number): string | undefined {
+    const row = this.prep(
+        `SELECT thread_id FROM email_cache
+         WHERE account_id = ? AND mailbox_id = ? AND uid = ? AND uidvalidity = ? AND thread_id IS NOT NULL`,
+      )
+      .get(accountId, mailboxId, uid, uidvalidity) as { thread_id: string } | undefined;
+    return row?.thread_id;
+  }
+
+  // How many cached messages each of these threads has (absent = none).
+  countThreadMembers(accountId: number, threadIds: string[]): Map<string, number> {
+    const out = new Map<string, number>();
+    const uniqueIds = [...new Set(threadIds)];
+    for (let i = 0; i < uniqueIds.length; i += Store.IN_CHUNK) {
+      const chunk = uniqueIds.slice(i, i + Store.IN_CHUNK);
+      const rows = this.prep(
+        `SELECT thread_id, COUNT(*) AS n FROM email_cache WHERE account_id = ?
+         AND thread_id IN (${chunk.map(() => "?").join(",")}) GROUP BY thread_id`,
+      ).all(accountId, ...chunk) as { thread_id: string; n: number }[];
+      for (const row of rows) out.set(row.thread_id, row.n);
+    }
+    return out;
+  }
+
   deleteEmailCacheUids(accountId: number, mailboxId: number, uids: number[]): void {
     if (uids.length === 0) return;
     const txn = this.db.transaction((all: number[]) => {

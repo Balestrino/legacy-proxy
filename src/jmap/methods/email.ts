@@ -12,7 +12,7 @@ import { listMailboxes, recordMailboxUpdates, refreshMailboxCounts } from "./mai
 import { log } from "../../util/log.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { headersToEmailHeaders, projectHeaderProp } from "../../imap/headers.js";
-import { buildThreadIndex } from "./threads.js";
+import { buildThreadIndex, folderThreadLookup, threadLookup } from "./threads.js";
 import { keywordToFlag } from "../../mapping/flags.js";
 import { buildRfc822, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
 import { readBlob } from "../blobs.js";
@@ -323,11 +323,17 @@ export async function emailQuery(
   }
 
   if (args.collapseThreads === true) {
-    const indexed = await buildThreadIndex(ctx);
+    // Only the threads of the listed emails are needed, not the account-wide
+    // index (see cachedThreadLookup); for a single folder, only that folder
+    // has to be current (see folderThreadLookup).
+    const folder = inMailbox ? collapseFolder(ctx, inMailbox) : null;
+    const threadOf = folder
+      ? await folderThreadLookup(ctx, ctx.client, folder.mailboxIdx, folder.name)
+      : await threadLookup(ctx);
     const seen = new Set<string>();
     const dedup: string[] = [];
     for (const id of orderedIds) {
-      const tid = indexed.byEmail.get(id) ?? id;
+      const tid = threadOf(id) ?? id;
       if (seen.has(tid)) continue;
       seen.add(tid);
       dedup.push(id);
@@ -344,6 +350,14 @@ export async function emailQuery(
     total: orderedIds.length,
     ids: orderedIds.slice(start, start + lim),
   };
+}
+
+function collapseFolder(ctx: MailCtx, inMailbox: string): { mailboxIdx: number; name: string } | null {
+  const mailboxIdx = decodeMailboxId(inMailbox).mailboxIdx;
+  const row = ctx.store
+    .prep(`SELECT name FROM mailbox WHERE id = ? AND account_id = ?`)
+    .get(mailboxIdx, ctx.account.id) as { name: string } | undefined;
+  return row ? { mailboxIdx, name: row.name } : null;
 }
 
 interface SortSpec { property: string; isAscending?: boolean; keyword?: string }
