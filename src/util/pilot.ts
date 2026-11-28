@@ -21,7 +21,26 @@ export function installPilotGuards<L extends FastifyBaseLogger>(app: FastifyInst
   const active = { work: 0, session: 0, events: 0, tagCounts: 0 };
   type Lane = keyof typeof active;
   const admitted = new WeakMap<FastifyRequest, Lane>();
-  const buckets = new Map<string, { at: number; count: number }>();
+  type Bucket = { at: number; count: number };
+  const buckets = new Map<string, Bucket>();
+  // The per-minute buckets a request was counted in, to give the count back
+  // when a concurrency lane refuses it: a refused request did no work, and a
+  // client retrying against a full lane must not use up its minute that way.
+  const counted = new WeakMap<FastifyRequest, Bucket[]>();
+  const uncount = (req: FastifyRequest) => {
+    for (const bucket of counted.get(req) ?? []) if (bucket.count > 0) bucket.count--;
+    counted.delete(req);
+  };
+  // These guards answer before @fastify/cors has run. Without its headers a
+  // browser reports a refusal as a network error: the webmail sees neither
+  // the 429 nor Retry-After. Only for the origins the pilot admits.
+  const allowOrigin = (req: FastifyRequest, reply: { header(name: string, value: string): unknown }) => {
+    const origin = req.headers.origin;
+    if (!origin || !origins.has(origin)) return;
+    reply.header("Access-Control-Allow-Origin", origin);
+    reply.header("Vary", "Origin");
+    reply.header("Access-Control-Expose-Headers", "Retry-After");
+  };
   const release = (req: FastifyRequest) => {
     const lane = admitted.get(req);
     if (lane) {
@@ -47,18 +66,28 @@ export function installPilotGuards<L extends FastifyBaseLogger>(app: FastifyInst
     // concurrency and authentication caps, but allow that legitimate burst.
     const perCredential = lane === "work" ? 600 : 60;
     const globalLimit = lane === "work" ? 1200 : 120;
+    const inBuckets: Bucket[] = [];
     for (const [bucketKey, limit, name] of [[`${lane}:global`, globalLimit, "rate-service"], [`${lane}:${key}`, perCredential, "rate-credential"]] as const) {
       const bucket = buckets.get(bucketKey) ?? { at: now, count: 0 };
       if (++bucket.count > limit) {
         const retryAfterSec = Math.max(1, Math.ceil((bucket.at + 60_000 - now) / 1000));
         logLimitRefusal(req, { limit: name, status: 429, retryAfterSec, lane, max: limit, current: bucket.count });
+        allowOrigin(req, reply);
         return reply.header("Retry-After", String(retryAfterSec)).code(429).send({ error: "rate limited" });
       }
       buckets.set(bucketKey, bucket);
+      inBuckets.push(bucket);
     }
+    counted.set(req, inBuckets);
+    // A preflight does no work and @fastify/cors answers it at once. Refusing
+    // it for want of a slot would fail the real request in the browser with
+    // no status to show for it.
+    if (req.method === "OPTIONS") return;
     const maxActive = lane === "events" ? 4 : cfg.limits.maxConcurrentRequests;
     if (active[lane] >= maxActive) {
       logLimitRefusal(req, { limit: `concurrency-${lane}`, status: 429, retryAfterSec: 2, lane, max: maxActive, current: active[lane], active: { ...active } });
+      uncount(req);
+      allowOrigin(req, reply);
       return reply.header("Retry-After", "2").code(429).send({ error: "too many concurrent requests" });
     }
     active[lane]++;
@@ -83,6 +112,7 @@ export function installPilotGuards<L extends FastifyBaseLogger>(app: FastifyInst
     ) {
       if (active.tagCounts >= 2) {
         logLimitRefusal(req, { limit: "concurrency-tag-counts", status: 429, retryAfterSec: 2, lane: "tagCounts", max: 2, current: active.tagCounts, active: { ...active } });
+        uncount(req);
         return reply.header("Retry-After", "2").code(429).send({ error: "too many concurrent tag count requests" });
       }
       active.work--;

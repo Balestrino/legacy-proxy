@@ -14,6 +14,9 @@ export const CORS_MAX_AGE = 7200;
 export const corsOptions: FastifyCorsOptions = {
   origin: process.env.PILOT_MODE === "1" ? (process.env.CORS_ORIGINS ?? "").split(",").filter(Boolean) : true,
   maxAge: CORS_MAX_AGE,
+  // A page's script cannot read Retry-After of a 429 or 503 unless the answer
+  // says it may: without it the webmail cannot tell how long to wait.
+  exposedHeaders: ["Retry-After"],
 };
 
 /**

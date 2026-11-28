@@ -125,10 +125,11 @@ describe("pilot refusals name their limit in the log", () => {
       expectRefused(await post(app), "2", "too many concurrent requests");
       expectRefused(await get(app, DOWNLOAD), "2", "too many concurrent requests");
       expectRefused(await post(app, ALICE, echo, "/jmap/upload/acct-marker"), "2", "too many concurrent requests");
-      expectRefused(await app.inject({ method: "OPTIONS", url: "/jmap", headers: { origin: ORIGIN }, remoteAddress: ADDRESS }), "2", "too many concurrent requests");
+      // A preflight takes no slot and is not refused for want of one (no CORS plugin here: 404).
+      expect((await app.inject({ method: "OPTIONS", url: "/jmap", headers: { origin: ORIGIN }, remoteAddress: ADDRESS })).statusCode).toBe(404);
     } finally { busy.release(); await first; await app.close(); }
     const lines = refusals();
-    expect(lines.map((line) => [line.method, line.route])).toEqual([["POST", "jmap"], ["GET", "download"], ["POST", "upload"], ["OPTIONS", "jmap"]]);
+    expect(lines.map((line) => [line.method, line.route])).toEqual([["POST", "jmap"], ["GET", "download"], ["POST", "upload"]]);
     for (const line of lines) {
       expect(line).toMatchObject({ limit: "concurrency-work", lane: "work", max: 1, current: 1, status: 429, retryAfterSec: 2, active: { work: 1, session: 0, events: 0, tagCounts: 0 } });
       expectClean(line);
