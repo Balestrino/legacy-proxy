@@ -60,6 +60,9 @@ export interface LiveMailboxStatus {
   uidValidity: number;
   uidNext: number;
   messages: number;
+  unseen?: number;
+  /** HIGHESTMODSEQ, when the server has CONDSTORE. Gmail reports one value for the whole account. */
+  highestModseq?: string;
 }
 const liveStatus = new Map<number, Map<string, LiveMailboxStatus>>();
 
@@ -90,7 +93,11 @@ export async function listMailboxes(
     }
   }
   const list = await client.list({
-    statusQuery: { messages: true, unseen: true, uidNext: true, uidValidity: true },
+    statusQuery: {
+      messages: true, unseen: true, uidNext: true, uidValidity: true,
+      // Asked only of servers that announce CONDSTORE; others may refuse the item.
+      ...(client.capabilities?.has("CONDSTORE") ? { highestModseq: true } : {}),
+    },
   });
   const statusByPath = new Map<string, LiveMailboxStatus>();
   for (const it of list) {
@@ -100,6 +107,8 @@ export async function listMailboxes(
       uidValidity: Number(st.uidValidity),
       uidNext: Number(st.uidNext),
       messages: st.messages,
+      ...(st.unseen == null ? {} : { unseen: st.unseen }),
+      ...(st.highestModseq == null ? {} : { highestModseq: String(st.highestModseq) }),
     });
   }
   liveStatus.set(account.id, statusByPath);

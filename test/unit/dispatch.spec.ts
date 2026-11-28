@@ -4,8 +4,9 @@
 // earlier one has to see the earlier one's result, which means it must not be
 // grouped with it.
 
-import { describe, expect, it } from "vitest";
-import { dispatch, hasCrossCallReference, type MethodCall } from "../../src/jmap/router.js";
+import { describe, expect, it, vi } from "vitest";
+import { describeCall, dispatch, hasCrossCallReference, type MethodCall } from "../../src/jmap/router.js";
+import { log } from "../../src/util/log.js";
 
 const CORE = "urn:ietf:params:jmap:core";
 
@@ -137,5 +138,53 @@ describe("dispatch", () => {
       ctx,
     );
     expect(out.createdIds).toEqual({ tmp: "real-id" });
+  });
+});
+
+// The request log carries no method names, so a slow request could not be told
+// from another. A request that takes long is logged with the shape of its calls
+// and never with a value from them.
+describe("slow request log", () => {
+  it("describes a call by names and counts only", () => {
+    expect(describeCall(["Email/query", {
+      accountId: "8062", limit: 1, calculateTotal: true,
+      filter: { operator: "AND", conditions: [{ hasKeyword: "$label:secret-project" }, { notKeyword: "$seen" }] },
+    }, "total_0"])).toBe("Email/query[allFolders,tagCount,filter=hasKeyword+notKeyword,total,limit=1]");
+    expect(describeCall(["Email/query", {
+      filter: { inMailbox: "Mabc", text: "private words" }, sort: [{ property: "receivedAt", isAscending: false }],
+      collapseThreads: true, limit: 50, position: 100,
+    }, "0"])).toBe("Email/query[folder,filter=inMailbox+text,sort=receivedAt,collapse,limit=50,position=100]");
+    expect(describeCall(["Email/get", { "#ids": { resultOf: "0", name: "Email/query", path: "/ids" }, properties: ["id", "subject"], fetchTextBodyValues: true }, "1"]))
+      .toBe("Email/get[ids=ref,properties=2,bodies]");
+    expect(describeCall(["Email/set", { update: { Ea: { "keywords/$seen": true }, Eb: {} }, destroy: ["Ec"] }, "2"]))
+      .toBe("Email/set[update=2,destroy=1]");
+    expect(describeCall(["Core/echo", { hello: "world" }, "3"])).toBe("Core/echo");
+    expect(describeCall(["Bad name\n{}", {}, "4"])).toBe("Bad?name???");
+  });
+
+  it("logs the calls of a request that took long, and nothing for a quick one", async () => {
+    let now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const info = vi.spyOn(log, "info").mockImplementation(() => undefined);
+    try {
+      const slow = {
+        ...ctx,
+        methods: { "Core/echo": async (args: Record<string, unknown>) => { now += Number(args.takes ?? 0); return args; } },
+      } satisfies Parameters<typeof dispatch>[1];
+      await dispatch({ using: [CORE], methodCalls: [echo("a", { takes: 10 }), echo("b", { takes: 20 })] }, slow);
+      expect(info).not.toHaveBeenCalled();
+      await dispatch({ using: [CORE], methodCalls: [echo("a", { takes: 10 }), echo("b", { takes: 4000 })] }, slow);
+      const logged = info.mock.calls.filter((c) => c[1] === "slow jmap request");
+      expect(logged, JSON.stringify(info.mock.calls)).toHaveLength(1);
+      const [fields] = logged[0] as unknown as [{ ms: number; calls: string[] }, string];
+      expect(fields.ms).toBe(4010);
+      // Independent reads run together, so their times overlap; one entry per call, in request order.
+      expect(fields.calls).toHaveLength(2);
+      for (const entry of fields.calls) expect(entry).toMatch(/^Core\/echo \d+ms$/);
+      expect(fields.calls[1]).toBe("Core/echo 4000ms");
+    } finally {
+      clock.mockRestore();
+      info.mockRestore();
+    }
   });
 });

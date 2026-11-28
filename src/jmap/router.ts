@@ -1,6 +1,7 @@
 import { log } from "../util/log.js";
 import { JmapError, invalidArguments, unknownMethod } from "./errors.js";
 import { harvestCreatedIds, resolveArgs, type CreatedIds } from "./refs.js";
+import { isTagCountQuery } from "../imap/search.js";
 
 export type MethodCall = [string, Record<string, unknown>, string];
 
@@ -260,6 +261,52 @@ async function runCall(
   }
 }
 
+/** Requests that take at least this long are logged with their calls. 0 turns it off. */
+const SLOW_REQUEST_LOG_MS = Number(process.env.SLOW_REQUEST_LOG_MS ?? 3000);
+
+function filterProperties(filter: unknown, out: Set<string>, depth = 0): Set<string> {
+  if (!filter || typeof filter !== "object" || depth > 8) return out;
+  const f = filter as Record<string, unknown>;
+  if (Array.isArray(f.conditions)) for (const c of f.conditions.slice(0, 64)) filterProperties(c, out, depth + 1);
+  else for (const k of Object.keys(f)) if (/^[A-Za-z]{1,32}$/.test(k)) out.add(k);
+  return out;
+}
+
+/**
+ * What a call was, for the slow-request log: the method name and the shape of
+ * its arguments. Property names and counts only; never a value the user typed,
+ * an id, an address or a keyword.
+ */
+export function describeCall(call: MethodCall): string {
+  const name = String(call[0]).replace(/[^A-Za-z/]/g, "?").slice(0, 40);
+  const a = (call[1] ?? {}) as Record<string, unknown>;
+  const parts: string[] = [];
+  const count = (key: string, label = key) => {
+    if (Array.isArray(a[key])) parts.push(`${label}=${(a[key] as unknown[]).length}`);
+    else if (a[key] && typeof a[key] === "object") parts.push(`${label}=${Object.keys(a[key] as object).length}`);
+    else if (`#${key}` in a) parts.push(`${label}=ref`);
+  };
+  if (name.endsWith("/query")) {
+    const props = filterProperties(a.filter, new Set());
+    parts.push(props.has("inMailbox") ? "folder" : "allFolders");
+    if (isTagCountQuery(a)) parts.push("tagCount");
+    if (props.size) parts.push(`filter=${[...props].sort().slice(0, 12).join("+")}`);
+    if (Array.isArray(a.sort)) {
+      const sort = a.sort.slice(0, 4).map((x) => String((x as { property?: unknown })?.property)).filter((x) => /^[A-Za-z]{1,32}$/.test(x));
+      if (sort.length) parts.push(`sort=${sort.join("+")}`);
+    }
+    if (a.collapseThreads === true) parts.push("collapse");
+    if (a.calculateTotal === true) parts.push("total");
+    if (typeof a.limit === "number") parts.push(`limit=${a.limit}`);
+    if (typeof a.position === "number" && a.position > 0) parts.push(`position=${a.position}`);
+  } else {
+    for (const key of ["ids", "emailIds", "blobIds", "create", "update", "destroy"]) count(key);
+    if (Array.isArray(a.properties)) parts.push(`properties=${a.properties.length}`);
+    if (a.fetchTextBodyValues === true || a.fetchHTMLBodyValues === true || a.fetchAllBodyValues === true) parts.push("bodies");
+  }
+  return parts.length ? `${name}[${parts.join(",")}]` : name;
+}
+
 export async function dispatch(env: RequestEnvelope, ctx: DispatchContext): Promise<ResponseEnvelope> {
   if (!isRequestEnvelope(env)) throw new JmapError("notRequest", NOT_REQUEST_PROBLEM.detail);
   if (env.methodCalls.length > ctx.maxCallsInRequest) {
@@ -287,6 +334,16 @@ export async function dispatch(env: RequestEnvelope, ctx: DispatchContext): Prom
   };
 
   const calls = env.methodCalls;
+  const started = Date.now();
+  const timings: string[] = [];
+  const timed = async (index: number, call: MethodCall): Promise<CallOutcome> => {
+    const t = Date.now();
+    try {
+      return await runCall(call, prior, createdIds, using, ctx);
+    } finally {
+      timings[index] = `${describeCall(call)} ${Date.now() - t}ms`;
+    }
+  };
   let i = 0;
   while (i < calls.length) {
     // A run of independent reads goes out together; anything else runs alone
@@ -303,7 +360,7 @@ export async function dispatch(env: RequestEnvelope, ctx: DispatchContext): Prom
     if (end - i > 1) {
       const group = calls.slice(i, end);
       const outcomes = await Promise.all(
-        group.map((call) => runCall(call, prior, createdIds, using, ctx)),
+        group.map((call, k) => timed(i + k, call)),
       );
       // Responses are appended in the client's original order regardless of
       // which call finished first.
@@ -313,8 +370,13 @@ export async function dispatch(env: RequestEnvelope, ctx: DispatchContext): Prom
     }
 
     const call = calls[i]!;
-    record(call, await runCall(call, prior, createdIds, using, ctx));
+    record(call, await timed(i, call));
     i++;
+  }
+
+  const elapsed = Date.now() - started;
+  if (SLOW_REQUEST_LOG_MS > 0 && elapsed >= SLOW_REQUEST_LOG_MS) {
+    log.info({ ms: elapsed, calls: timings }, "slow jmap request");
   }
 
   const createdIdsOut: Record<string, string> = {};

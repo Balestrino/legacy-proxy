@@ -7,8 +7,8 @@ import { dateMs, fetchEmailsBatch, isoDate, type JmapEmail } from "../../imap/fe
 import { withMailbox } from "../../imap/client.js";
 import { fetchByUid } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
-import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search.js";
-import { listMailboxes, recordMailboxUpdates, refreshMailboxCounts } from "./mailbox.js";
+import { compileFilter, isTagCountQuery, UnsupportedFilter, type Filter } from "../../imap/search.js";
+import { listMailboxes, liveMailboxStatus, recordMailboxUpdates, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { headersToEmailHeaders, projectHeaderProp } from "../../imap/headers.js";
@@ -110,6 +110,78 @@ function searchCacheKey(
   filter: Filter,
 ): string {
   return `${accountId}|${mailboxIdx}|${uidvalidity}|${stableHash(filter)}`;
+}
+
+// Bulwark's tag counters (isTagCountQuery) ask, for every tag, how many
+// messages of the whole account carry it: one SELECT and one SEARCH per folder
+// and per counter, 10-50 s per tag on a large Gmail account, repeated at every
+// page load. The hits of each folder are therefore kept between requests and
+// the folder is searched again only when it changed:
+//  - the folder's HIGHESTMODSEQ from LIST-STATUS is the same: nothing changed;
+//  - Gmail only (its HIGHESTMODSEQ is one value for the whole account, so it
+//    moves with every message anywhere): UIDVALIDITY, UIDNEXT, the message
+//    count and the unseen count are the same, for at most
+//    FOLDER_COUNT_MAX_AGE_MS. Those four do not see a `$label:` keyword put on
+//    a message that was already there, so Email/set drops the kept counts of
+//    every label it touches (invalidateFolderCounts). A label changed by
+//    another IMAP client is seen when the entry expires.
+interface FolderCountEntry {
+  found: SortableHit[];
+  counts: string;
+  modseq?: string;
+  labels: string[];
+  storedAt: number;
+}
+const folderCounts = new Map<string, FolderCountEntry>();
+const folderCountGeneration = new Map<number, number>();
+export const FOLDER_COUNT_MAX_AGE_MS = 30 * 60_000;
+const FOLDER_COUNT_MAX = 2000;
+
+function folderCountStamp(live: LiveMailboxStatus): string {
+  return `${live.uidValidity}:${live.uidNext}:${live.messages}:${live.unseen ?? "?"}`;
+}
+
+function keptFolderCount(key: string, live: LiveMailboxStatus, gmail: boolean): SortableHit[] | undefined {
+  const entry = folderCounts.get(key);
+  if (!entry) return undefined;
+  if (entry.modseq !== undefined && entry.modseq === live.highestModseq) return entry.found;
+  if (
+    gmail && live.unseen !== undefined && entry.counts === folderCountStamp(live) &&
+    Date.now() - entry.storedAt < FOLDER_COUNT_MAX_AGE_MS
+  ) return entry.found;
+  folderCounts.delete(key);
+  return undefined;
+}
+
+function labelKeywords(filter: Filter, out: string[] = []): string[] {
+  if ("operator" in filter) for (const c of filter.conditions) labelKeywords(c, out);
+  else for (const k of [filter.hasKeyword, filter.notKeyword]) if (k?.startsWith("$label:")) out.push(k);
+  return out;
+}
+
+/**
+ * Forget the kept tag counts of an account: those of the given `$label:`
+ * keywords, or all of them. Walks in flight do not store what they found.
+ */
+export function invalidateFolderCounts(accountId: number, labels?: ReadonlySet<string>): void {
+  folderCountGeneration.set(accountId, (folderCountGeneration.get(accountId) ?? 0) + 1);
+  const prefix = `${accountId}|`;
+  for (const [k, entry] of folderCounts) {
+    if (k.startsWith(prefix) && (!labels || entry.labels.some((l) => labels.has(l)))) folderCounts.delete(k);
+  }
+}
+
+/** The `$label:` keywords an Email/set update writes; null when it replaces `keywords` whole. */
+export function updatedLabelKeywords(update: Record<string, unknown> | undefined): Set<string> | null {
+  const labels = new Set<string>();
+  for (const patch of Object.values(update ?? {})) {
+    if (!patch || typeof patch !== "object") continue;
+    for (const key of Object.keys(patch)) {
+      if (key === "keywords") return null;
+      if (key.startsWith("keywords/$label:")) labels.add(key.slice("keywords/".length).replace(/~1/g, "/").replace(/~0/g, "~"));
+    }
+  }
+  return labels;
 }
 
 // Deterministic JSON: keys sorted at every level so logically-equal filters
@@ -286,7 +358,10 @@ export async function emailQuery(
   const inMailbox = findInMailbox(filter);
   const full = inMailbox
     ? await emailQuerySingleMailboxFull(ctx, filter, imapFilter, inMailbox, sort, ascending, needsFetch)
-    : await emailQueryAccountWideFull(ctx, filter, imapFilter, sort, ascending, needsFetch);
+    : await emailQueryAccountWideFull(
+        ctx, filter, imapFilter, sort, ascending, needsFetch,
+        isTagCountQuery(args as unknown as Record<string, unknown>),
+      );
 
   let orderedIds = full.ids;
 
@@ -634,6 +709,7 @@ async function emailQueryAccountWideFull(
   sort: SortSpec[],
   ascending: boolean,
   needsFetch: boolean,
+  keepFolderCounts = false,
 ): Promise<{ ids: string[]; queryState: string }> {
   const otherThan = findInMailboxOtherThan(filter);
   const excludedIdxs = new Set<number>();
@@ -746,15 +822,45 @@ async function emailQueryAccountWideFull(
     return found;
   };
 
+  const gmail = ctx.account.kind === "gmail";
+  const generation = folderCountGeneration.get(ctx.account.id) ?? 0;
   const perFolder = await mapWithConcurrency(targets, ACCOUNT_SCAN_CONCURRENCY, async (t) => {
+    // Tag counters: the folder as LIST-STATUS last saw it decides whether the
+    // hits kept from an earlier request still stand. The stamp is taken before
+    // the search, so a change in between only costs one more search later.
+    const live = keepFolderCounts ? liveMailboxStatus(ctx.account.id, t.row.name) : undefined;
+    const key = live
+      ? `${searchCacheKey(ctx.account.id, t.idx, live.uidValidity, filter)}|${JSON.stringify(sort)}`
+      : undefined;
+    if (key && live) {
+      const kept = keptFolderCount(key, live, gmail);
+      if (kept) return kept;
+    }
     try {
       // Gmail draft markers need only one folder. Use the connection
       // already held by this request so an account-wide index scan on
       // the bulk connection cannot also occupy an interactive slot.
-      if (!ctx.pool || gmailDraftsId !== undefined) return await scanFolder(t.idx, t.row, ctx.client);
-      return await ctx.pool.withConnection(ctx.account, "bulk", (client) =>
-        scanFolder(t.idx, t.row, client),
-      );
+      const found = !ctx.pool || gmailDraftsId !== undefined
+        ? await scanFolder(t.idx, t.row, ctx.client)
+        : await ctx.pool.withConnection(ctx.account, "bulk", (client) =>
+            scanFolder(t.idx, t.row, client),
+          );
+      if (
+        key && live && (live.highestModseq !== undefined || (gmail && live.unseen !== undefined)) &&
+        (folderCountGeneration.get(ctx.account.id) ?? 0) === generation
+      ) {
+        folderCounts.delete(key);
+        folderCounts.set(key, {
+          found, counts: folderCountStamp(live), modseq: live.highestModseq,
+          labels: labelKeywords(filter), storedAt: Date.now(),
+        });
+        // Map keeps insertion order: the oldest entries go first.
+        for (const k of folderCounts.keys()) {
+          if (folderCounts.size <= FOLDER_COUNT_MAX) break;
+          folderCounts.delete(k);
+        }
+      }
+      return found;
     } catch (e) {
       // A folder can disappear between LIST and SELECT (concurrent mutation),
       // and the DB may carry rows for folders the server no longer reports.
@@ -1010,6 +1116,8 @@ export async function emailSet(
     destroyed.length > 0;
   if (mutated) {
     invalidateSearchCacheForAccount(ctx.account.id);
+    const labels = updatedLabelKeywords(args.update as Record<string, unknown> | undefined);
+    if (!labels || labels.size > 0) invalidateFolderCounts(ctx.account.id, labels ?? undefined);
     ctx.store.recordChanges(ctx.account.id, "email", {
       created: Object.entries(created).map(([, r]) => (r as { id: string }).id),
       updated: Object.keys(updated),
