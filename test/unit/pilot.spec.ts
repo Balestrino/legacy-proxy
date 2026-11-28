@@ -62,7 +62,10 @@ it("reserves session capacity even while work is saturated and applies guards to
   const busy = app.inject({ method: "POST", url: "/jmap", payload });
   await began;
   try {
-    expect((await app.inject({ method: "POST", url: "/jmap", payload })).statusCode).toBe(429);
+    // A saturated work lane refuses a JMAP call with JMAP's limit error, which clients retry.
+    const refused = await app.inject({ method: "POST", url: "/jmap", payload });
+    expect(refused.statusCode).toBe(400);
+    expect(refused.json()).toMatchObject({ type: "urn:ietf:params:jmap:error:limit", limit: "maxConcurrentRequests" });
     expect((await app.inject({ url: "/jmap/session" })).statusCode).toBe(200);
   } finally { release(); await busy; }
   expect((await app.inject({ method: "POST", url: "/jmap/", payload: { methodCalls: [["Email/get", { ids: ["a", "b"] }, "x"]] } })).statusCode).toBe(400);

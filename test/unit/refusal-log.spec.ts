@@ -122,7 +122,11 @@ describe("pilot refusals name their limit in the log", () => {
     const first = post(app);
     await busy.started;
     try {
-      expectRefused(await post(app), "2", "too many concurrent requests");
+      // A JMAP call gets JMAP's own "too many at once", which the webmail retries.
+      const call = await post(app);
+      expect(call.statusCode).toBe(400);
+      expect(call.headers["retry-after"]).toBe("2");
+      expect(call.payload).toBe(JSON.stringify({ type: "urn:ietf:params:jmap:error:limit", status: 400, limit: "maxConcurrentRequests", detail: "At most 1 requests at a time" }));
       expectRefused(await get(app, DOWNLOAD), "2", "too many concurrent requests");
       expectRefused(await post(app, ALICE, echo, "/jmap/upload/acct-marker"), "2", "too many concurrent requests");
       // A preflight takes no slot and is not refused for want of one (no CORS plugin here: 404).
@@ -130,8 +134,9 @@ describe("pilot refusals name their limit in the log", () => {
     } finally { busy.release(); await first; await app.close(); }
     const lines = refusals();
     expect(lines.map((line) => [line.method, line.route])).toEqual([["POST", "jmap"], ["GET", "download"], ["POST", "upload"]]);
+    expect(lines.map((line) => line.status)).toEqual([400, 429, 429]);
     for (const line of lines) {
-      expect(line).toMatchObject({ limit: "concurrency-work", lane: "work", max: 1, current: 1, status: 429, retryAfterSec: 2, active: { work: 1, session: 0, events: 0, tagCounts: 0 } });
+      expect(line).toMatchObject({ limit: "concurrency-work", lane: "work", max: 1, current: 1, retryAfterSec: 2, active: { work: 1, session: 0, events: 0, tagCounts: 0 } });
       expectClean(line);
     }
   });
@@ -140,10 +145,10 @@ describe("pilot refusals name their limit in the log", () => {
     const refusals = watchLog();
     const app = pilotApp();
     const session = holding(1);
-    const streams = holding(4);
+    const streams = holding(8);
     app.get("/jmap/session", session.handler);
     app.get("/jmap/eventsource", streams.handler);
-    const open = [get(app, "/jmap/session"), ...[1, 2, 3, 4].map(() => get(app, "/jmap/eventsource?types=query-marker"))];
+    const open = [get(app, "/jmap/session"), ...[1, 2, 3, 4, 5, 6, 7, 8].map(() => get(app, "/jmap/eventsource?types=query-marker"))];
     await Promise.all([session.started, streams.started]);
     try {
       expectRefused(await get(app, "/.well-known/jmap"), "2", "too many concurrent requests");
@@ -151,8 +156,8 @@ describe("pilot refusals name their limit in the log", () => {
     } finally { session.release(); streams.release(); await Promise.all(open); await app.close(); }
     const lines = refusals();
     expect(lines).toHaveLength(2);
-    expect(lines[0]).toMatchObject({ limit: "concurrency-session", lane: "session", max: 1, current: 1, status: 429, retryAfterSec: 2, method: "GET", route: "session", active: { work: 0, session: 1, events: 4, tagCounts: 0 } });
-    expect(lines[1]).toMatchObject({ limit: "concurrency-events", lane: "events", max: 4, current: 4, status: 429, retryAfterSec: 2, method: "GET", route: "eventsource", active: { work: 0, session: 1, events: 4, tagCounts: 0 } });
+    expect(lines[0]).toMatchObject({ limit: "concurrency-session", lane: "session", max: 1, current: 1, status: 429, retryAfterSec: 2, method: "GET", route: "session", active: { work: 0, session: 1, events: 8, tagCounts: 0 } });
+    expect(lines[1]).toMatchObject({ limit: "concurrency-events", lane: "events", max: 8, current: 8, status: 429, retryAfterSec: 2, method: "GET", route: "eventsource", active: { work: 0, session: 1, events: 8, tagCounts: 0 } });
     lines.forEach(expectClean);
   });
 

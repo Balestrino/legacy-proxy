@@ -252,7 +252,10 @@ async function runCall(
     return { name, result, sideResponses: null };
   } catch (e) {
     const ms = Date.now() - t0;
-    log.warn({ method: name, callId, ms, err: (e as Error).message }, "jmap method error");
+    // cannotCalculateChanges is an ordinary answer, given whenever a state
+    // moved without a list of what changed (every IDLE event): not a warning.
+    const routine = e instanceof JmapError && e.type === "cannotCalculateChanges";
+    log[routine ? "info" : "warn"]({ method: name, callId, ms, err: (e as Error).message }, "jmap method error");
     const result =
       e instanceof JmapError
         ? e.toMethodError()

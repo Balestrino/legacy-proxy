@@ -40,6 +40,7 @@ function holding(count: number) {
 
 type App = Awaited<ReturnType<typeof pilotApp>>;
 const echo = { methodCalls: [["Core/echo", {}, "a"]] };
+const TOO_MANY = JSON.stringify({ type: "urn:ietf:params:jmap:error:limit", status: 400, limit: "maxConcurrentRequests", detail: "At most 1 requests at a time" });
 const counts = { methodCalls: [["Email/query", { limit: 1, calculateTotal: true, filter: { hasKeyword: "$label:x" } }, "total_0"]] };
 const post = (app: App, payload: unknown = echo, origin: string | null = ORIGIN) =>
   app.inject({ method: "POST", url: "/jmap", headers: { authorization: AUTH, ...(origin ? { origin } : {}) }, payload: payload as Record<string, unknown> });
@@ -53,16 +54,16 @@ describe("pilot refusals as a browser sees them", () => {
     await busy.started;
     try {
       const refused = await post(app);
-      expect(refused.statusCode).toBe(429);
+      expect(refused.statusCode).toBe(400);
       expect(refused.headers["retry-after"]).toBe("2");
       expect(refused.headers["access-control-allow-origin"]).toBe(ORIGIN);
       expect(refused.headers["access-control-expose-headers"]).toBe("Retry-After");
       expect(refused.headers["vary"]).toBe("Origin");
-      expect(refused.payload).toBe(JSON.stringify({ error: "too many concurrent requests" }));
+      expect(refused.payload).toBe(TOO_MANY);
 
       // Not a browser: nothing added.
       const plain = await post(app, echo, null);
-      expect(plain.statusCode).toBe(429);
+      expect(plain.statusCode).toBe(400);
       expect(plain.headers["access-control-allow-origin"]).toBeUndefined();
       expect(plain.headers["access-control-expose-headers"]).toBeUndefined();
 
@@ -102,7 +103,7 @@ describe("pilot refusals as a browser sees them", () => {
       expect(preflight.statusCode).toBe(204);
       expect(preflight.headers["access-control-allow-origin"]).toBe(ORIGIN);
       // It took no slot: the request in flight is still the only one counted.
-      expect((await post(app)).statusCode).toBe(429);
+      expect((await post(app)).statusCode).toBe(400);
     } finally { busy.release(); await first; await app.close(); }
   });
 
@@ -145,7 +146,7 @@ describe("a request refused for want of a slot", () => {
       // More refusals than the credential's 600 a minute and the service's 1200.
       for (let i = 0; i < 1300; i++) {
         const refused = await post(app);
-        expect(refused.payload).toBe(JSON.stringify({ error: "too many concurrent requests" }));
+        expect(refused.payload).toBe(TOO_MANY);
       }
     } finally { busy.release(); await first; }
     try {
@@ -182,5 +183,26 @@ describe("a request refused for want of a slot", () => {
       expect(refused.statusCode).toBe(429);
       expect(refused.payload).toBe(JSON.stringify({ error: "rate limited" }));
     } finally { await app.close(); }
+  });
+});
+
+describe("what a full work lane answers", () => {
+  it("refuses a JMAP call the JMAP way and anything else with 429", async () => {
+    const app = await pilotApp();
+    const busy = holding(1);
+    app.post("/jmap", busy.handler);
+    app.get("/jmap/download/:accountId/:blobId/:type/:name", async () => ({ ok: true }));
+    const first = post(app);
+    await busy.started;
+    try {
+      // RFC 8620 3.6.1, the answer the per-account check gives too: the webmail backs off and retries.
+      const call = await post(app);
+      expect(call.statusCode).toBe(400);
+      expect(call.json()).toEqual({ type: "urn:ietf:params:jmap:error:limit", status: 400, limit: "maxConcurrentRequests", detail: "At most 1 requests at a time" });
+      const download = await app.inject({ method: "GET", url: "/jmap/download/a/b/image%2Fpng/x.png", headers: { authorization: AUTH, origin: ORIGIN } });
+      expect(download.statusCode).toBe(429);
+      expect(download.headers["retry-after"]).toBe("2");
+      expect(download.json()).toEqual({ error: "too many concurrent requests" });
+    } finally { busy.release(); await first; await app.close(); }
   });
 });

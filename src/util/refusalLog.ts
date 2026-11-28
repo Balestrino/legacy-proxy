@@ -19,8 +19,10 @@ export type LimitName =
   | "concurrency-session"
   | "concurrency-events"
   | "concurrency-tag-counts"
-  // server.ts: `/jmap` requests of one account being answered at once.
+  // server.ts: `/jmap` requests of one account being answered at once, and
+  // the ones still working after their client went away.
   | "account-concurrency"
+  | "account-abandoned"
   // auth/loginLimit.ts: refused logins of one (address, user name) pair or of
   // one address; "pending" when the logins still running would use up the rest.
   | "login-failures-user"

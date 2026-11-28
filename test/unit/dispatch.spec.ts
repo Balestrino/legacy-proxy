@@ -6,6 +6,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { describeCall, dispatch, hasCrossCallReference, type MethodCall } from "../../src/jmap/router.js";
+import { JmapError } from "../../src/jmap/errors.js";
 import { log } from "../../src/util/log.js";
 
 const CORE = "urn:ietf:params:jmap:core";
@@ -185,6 +186,30 @@ describe("slow request log", () => {
     } finally {
       clock.mockRestore();
       info.mockRestore();
+    }
+  });
+});
+
+// Every IDLE event moves a state without a list of what changed, and the next
+// */changes is then answered cannotCalculateChanges: routine, so not a warning.
+describe("method errors in the log", () => {
+  it("logs cannotCalculateChanges at info and any other method error at warn", async () => {
+    const info = vi.spyOn(log, "info").mockImplementation(() => undefined);
+    const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    try {
+      const failing = {
+        ...ctx,
+        methods: { "Core/echo": async (args: Record<string, unknown>) => { throw new JmapError(String(args.type)); } },
+      } satisfies Parameters<typeof dispatch>[1];
+      const out = await dispatch({ using: [CORE], methodCalls: [echo("a", { type: "cannotCalculateChanges" })] }, failing);
+      expect(out.methodResponses[0]![0]).toBe("error");
+      expect(info.mock.calls.filter((c) => c[1] === "jmap method error")).toHaveLength(1);
+      expect(warn).not.toHaveBeenCalled();
+      await dispatch({ using: [CORE], methodCalls: [echo("b", { type: "serverFail" })] }, failing);
+      expect(warn.mock.calls.filter((c) => c[1] === "jmap method error")).toHaveLength(1);
+    } finally {
+      info.mockRestore();
+      warn.mockRestore();
     }
   });
 });

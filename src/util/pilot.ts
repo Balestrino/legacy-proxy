@@ -19,6 +19,10 @@ export function installPilotGuards<L extends FastifyBaseLogger>(app: FastifyInst
   // Session checks and long-lived event streams must not compete with a
   // folder refresh or attachment download for the same request slots.
   const active = { work: 0, session: 0, events: 0, tagCounts: 0 };
+  // Event streams of the whole service: two accounts in four tabs. Four, the
+  // earlier value, was used up by two tabs, well under the ten streams per
+  // account the event hub itself allows.
+  const EVENT_STREAMS = 8;
   type Lane = keyof typeof active;
   const admitted = new WeakMap<FastifyRequest, Lane>();
   type Bucket = { at: number; count: number };
@@ -83,12 +87,22 @@ export function installPilotGuards<L extends FastifyBaseLogger>(app: FastifyInst
     // it for want of a slot would fail the real request in the browser with
     // no status to show for it.
     if (req.method === "OPTIONS") return;
-    const maxActive = lane === "events" ? 4 : cfg.limits.maxConcurrentRequests;
+    const maxActive = lane === "events" ? EVENT_STREAMS : cfg.limits.maxConcurrentRequests;
     if (active[lane] >= maxActive) {
-      logLimitRefusal(req, { limit: `concurrency-${lane}`, status: 429, retryAfterSec: 2, lane, max: maxActive, current: active[lane], active: { ...active } });
+      // The session advertises maxConcurrentRequests per account while this
+      // lane is one for the whole service, so a well-behaved client can run
+      // into it. A JMAP call is therefore refused the way RFC 8620 §3.6.1
+      // says (and the per-account check in server.ts does): the webmail backs
+      // off and sends it again, whereas it gives up at once on a 429.
+      const jmapCall = lane === "work" && req.method === "POST" && pathname === "/jmap";
+      const status = jmapCall ? 400 : 429;
+      logLimitRefusal(req, { limit: `concurrency-${lane}`, status, retryAfterSec: 2, lane, max: maxActive, current: active[lane], active: { ...active } });
       uncount(req);
       allowOrigin(req, reply);
-      return reply.header("Retry-After", "2").code(429).send({ error: "too many concurrent requests" });
+      reply.header("Retry-After", "2").code(status);
+      return jmapCall
+        ? reply.send({ type: "urn:ietf:params:jmap:error:limit", status: 400, limit: "maxConcurrentRequests", detail: `At most ${maxActive} requests at a time` })
+        : reply.send({ error: "too many concurrent requests" });
     }
     active[lane]++;
     admitted.set(req, lane);

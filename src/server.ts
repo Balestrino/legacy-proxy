@@ -8,6 +8,7 @@ import { loadConfig, type AppConfig, type ProviderConfig } from "./util/config.j
 import { log } from "./util/log.js";
 import { pilotEnabled, pilotAllowsImap, installPilotGuards } from "./util/pilot.js";
 import { logLimitRefusal, type LimitDetail } from "./util/refusalLog.js";
+import { AccountSlots } from "./util/accountSlots.js";
 import { corsOptions, fromBrowser } from "./util/cors.js";
 import { Store } from "./state/store.js";
 import { ImapPool } from "./imap/pool.js";
@@ -570,7 +571,7 @@ app.get("/jmap/session", async (req, reply) => {
 });
 
 // `/jmap` requests being answered, per account.
-const jmapRequestsInFlight = new Map<number, number>();
+const jmapRequests = new AccountSlots(cfg.limits.maxConcurrentRequests);
 
 app.post("/jmap", async (req, reply) => {
   const account = await requireAccount(req, reply);
@@ -589,9 +590,9 @@ app.post("/jmap", async (req, reply) => {
   // RFC 8620 §3.6.1: a request over the account's maxConcurrentRequests is
   // refused before any method runs, so the client may replay it. Same answer
   // as Stalwart gives, which JMAP clients already back off and retry on.
-  const running = jmapRequestsInFlight.get(account.id) ?? 0;
-  if (running >= cfg.limits.maxConcurrentRequests) {
-    logLimitRefusal(req, { limit: "account-concurrency", status: 400, max: cfg.limits.maxConcurrentRequests, current: running, accountId: account.id });
+  const slot = jmapRequests.enter(account.id);
+  if (!slot.ok) {
+    logLimitRefusal(req, { limit: slot.limit, status: 400, max: cfg.limits.maxConcurrentRequests, current: slot.current, accountId: account.id });
     return reply.code(400).send({
       type: "urn:ietf:params:jmap:error:limit",
       status: 400,
@@ -599,7 +600,10 @@ app.post("/jmap", async (req, reply) => {
       detail: `At most ${cfg.limits.maxConcurrentRequests} requests per account at a time`,
     });
   }
-  jmapRequestsInFlight.set(account.id, running + 1);
+  // The client may have gone while the login was being checked. The event
+  // fires when the answer has gone out too; by then the slot has been left.
+  if (reply.raw.destroyed) slot.abandon();
+  else reply.raw.once("close", () => slot.abandon());
   try {
     const out = await dispatch(env, {
       methods: makeLegacyMethods({ cfg, pool, store, account, dispatcher }),
@@ -619,9 +623,7 @@ app.post("/jmap", async (req, reply) => {
     log.error({ err: (e as Error).message }, "jmap dispatch error");
     return reply.code(500).send({ error: "internal" });
   } finally {
-    const left = (jmapRequestsInFlight.get(account.id) ?? 1) - 1;
-    if (left > 0) jmapRequestsInFlight.set(account.id, left);
-    else jmapRequestsInFlight.delete(account.id);
+    slot.leave();
   }
 });
 
