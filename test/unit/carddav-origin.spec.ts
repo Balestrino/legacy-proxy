@@ -4,7 +4,7 @@ import { CardDavClient } from "../../src/carddav/client.js";
 
 it("rejects a client-selected URL before sending CardDAV credentials outside the provider", async () => {
   const client = new CardDavClient({ host: "dav.example.invalid", port: 443, secure: true, creds: { mech: "PLAIN", username: "fake@example.invalid", password: "synthetic" } });
-  await expect(client.deleteResource("http://127.0.0.1:12345/foreign")).rejects.toThrow("Cross-origin");
+  await expect(client.deleteResource("http://127.0.0.1:12345/foreign")).rejects.toThrow("outside the configured server");
 });
 
 it("rejects a discovery redirect to another origin", async () => {
@@ -13,7 +13,7 @@ it("rejects a discovery redirect to another origin", async () => {
   try {
     const port = (server.address() as { port: number }).port;
     const client = new CardDavClient({ host: "127.0.0.1", port, secure: false, creds: { mech: "PLAIN", username: "fake@example.invalid", password: "synthetic" } });
-    await expect(client.discoverPrincipal()).rejects.toThrow("Cross-origin");
+    await expect(client.discoverPrincipal()).rejects.toThrow("outside the configured server");
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
   }

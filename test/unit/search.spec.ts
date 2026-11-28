@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compileFilter, UnsupportedFilter } from "../../src/imap/search.js";
+import { compileFilter } from "../../src/imap/search.js";
 
 describe("Email/query filter compiler", () => {
   it("compiles a leaf condition", () => {
@@ -41,8 +41,10 @@ describe("Email/query filter compiler", () => {
     }) as { or: unknown[] };
     expect(r.or).toHaveLength(2);
   });
-  it("leaves generic attachment filtering to the bodyStructure post-filter", () => {
-    expect(compileFilter({ hasAttachment: true })).toEqual({});
+  it("leaves hasAttachment to Email/query's post-filter on plain IMAP", () => {
+    // IMAP SEARCH has no attachment criterion; emailQuery checks bodyStructure instead.
+    expect(compileFilter({ subject: "a", hasAttachment: true })).toEqual({ subject: "a" });
+    expect(compileFilter({ hasAttachment: true }, { dialect: "gmail" })).toEqual({ gmraw: "has:attachment" });
   });
   it("routes Gmail text through X-GM-RAW", () => {
     expect(compileFilter({ text: "tax 2024" }, { dialect: "gmail" })).toEqual({

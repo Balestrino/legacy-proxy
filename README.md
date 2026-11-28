@@ -86,8 +86,28 @@ Transport:
   subscriber URL; once verified, every state change is forwarded as a
   `StateChange` POST. 404 / 410 responses retire the subscription; 8
   consecutive non-2xx responses also retire it.
+- A push URL must be `https` and its host must resolve to public addresses
+  only. This is checked when the subscription is created and again for every
+  POST: the host is resolved once and the POST goes to the address that was
+  checked. Redirects are not followed, and a failed delivery logs the host,
+  never the URL. A relay on a private network, or one reached over plain
+  `http`, needs `PUSH_ALLOW_PRIVATE_URLS=1`.
+  When upgrading from a version without this check: a subscription whose URL
+  is `http` stops being delivered unless `PUSH_ALLOW_PRIVATE_URLS=1` is set.
+  Each delivery then fails inside the proxy (logged with the host), and after
+  8 failed deliveries the proxy removes the subscription. A released Bulwark
+  webmail then tries to create a new one at its daily push resync, is refused
+  ("push URL must use https") and doesn't tell the user, so push stays off.
+  Before upgrading, serve the push relay over `https` and point the webmail's
+  relay URL at it, or set `PUSH_ALLOW_PRIVATE_URLS=1` (which also lifts the
+  private-address check). Users get push back at the webmail's next resync,
+  or at once with **Re-register** under "Notifications when Bulwark is
+  closed" in its settings.
 - IMAP IDLE: the proxy keeps a dedicated IMAP socket per account that has at
-  least one verified push subscription, watching INBOX. New arrivals bump
+  least one verified push subscription or an open event stream
+  (`/jmap/eventsource`), watching INBOX. After the account's last stream
+  closes the socket stays two more minutes, so clients that reconnect (or
+  use `closeafter=state`) don't log in again each time. New arrivals bump
   `EmailDelivery` (and `Email`, `Mailbox`); other-device flag changes bump
   `Email`; expunges bump `Email` and `Mailbox`.
 
@@ -106,6 +126,14 @@ Backends:
   A CardDAV account with no collections at all (a fresh Radicale user, for
   example) gets a `Contacts` address book created on the first
   `ContactCard/set`.
+  Requests, and the user's credentials, go only to the configured `carddav`
+  host, port and scheme. An href or a redirect that points anywhere else is
+  not followed, during discovery too; a redirect on the same host is (at most
+  four hops). A provider whose `/.well-known/carddav` redirects to another
+  host (iCloud-style setups) therefore has no contacts until that host is
+  configured directly: set `host`, `port` and `secure` to the server the
+  redirect leads to, and `basePath` to the DAV root there, or `principalPath`
+  to the user's principal to skip discovery.
 
 Auth and storage:
 
@@ -178,7 +206,9 @@ docker compose -f compose.prod.yml up -d
 ```
 
 `curl http://localhost:8080/healthz` returns `{"ok":true}` once the server is
-up. Clients connect via `http://localhost:8080/.well-known/jmap`.
+up. Clients connect via `http://localhost:8080/.well-known/jmap`. The compose
+files publish port 8080 on `127.0.0.1` only; other machines reach the proxy
+through a reverse proxy (see [TLS](#tls)).
 
 ### Build from source
 
@@ -218,10 +248,99 @@ The response carries `{ token, accountId, apiUrl }`. Use the token as
 opens a probe IMAP session with the supplied credentials, seals them into the
 vault, and only mints a token if IMAP accepts.
 
+A token is valid for 7 days. It ends earlier when the password behind it is
+replaced. When a sign-in (through `/api/login` or HTTP Basic) succeeds with a
+password other than the stored one, the proxy answers it at once and then
+checks the stored password at the mail server until the server accepts or
+refuses it:
+
+- If the server refuses the stored password, the new one replaced it: the proxy
+  stores the new password and moves the account's credential generation. From
+  then on every session made with the old password is answered `401`, the
+  IMAP connections that logged in with it, the push IDLE connection included,
+  are closed, its event streams end, and the push subscriptions made before
+  the change end. Sessions made with the new password, and the subscriptions
+  and streams they opened, keep working.
+- If the server still accepts the stored password, both are valid (one app
+  password per device, for example): nothing changes, and each device's Basic
+  header is cached as usual. The stored password is not checked again for that
+  second password for an hour.
+
+Until the check has an answer, only sessions made with the new password are
+served, and the proxy logs in with the new password for its own connections.
+Every other session of the account, and a sign-in with yet another password,
+waits for the answer while an attempt is due within 15 seconds and is then
+answered `401` or served as the answer says; otherwise it gets `503` with
+`Retry-After`. Event streams those sessions opened before end when the check
+starts; they can be opened again once it has its answer. Push subscriptions
+made before the check get nothing while it is open; they deliver again if it
+ends "accepted" and end if it ends "refused". A sign-in with the stored
+password answers the check itself: both are valid. A sign-in with the new
+password changes nothing about it. While a check opened by another password is
+open, this holds every other session of the account, including one the owner
+makes with a password they have just set: normally for milliseconds, up to an
+hour if the check is in its hourly phase, and up to 24 hours if the mail server
+gives no verdict.
+
+Only a refusal of the credentials answers "refused". An attempt that gets no
+answer (the server can't be reached, answers "try again later" with one of the
+codes listed below, or no login slot is free) is repeated after 5 seconds, 30
+seconds, 1, 2 and 5 minutes, five times every 10 minutes, then once an hour:
+at most 11 attempts in the first hour and one an hour after that, so a server
+that answers a locked account with "try again later" gets too few logins to
+keep the lock going. The attempts are the proxy's own logins with the password
+it holds: no client's address is counted for them and no client's hold delays
+them. They have 5 login slots of their own across all accounts, apart from the
+20 for callers.
+
+A check that still has no answer 24 hours after it opened (after at most 34
+attempts) counts as refused: the new password stays, and every device that
+signed in with the old password is signed out (`401`) and loses its push
+subscriptions. Its owner signs in again; if the old password still works at
+the mail server, that sign-in checks the new one in the same way. The check is
+kept in the database, so a restart holds the same sessions and goes on with the
+attempts, and with the 24 hours, where it left off.
+
+Signing in again with the same password ends nothing. Tokens issued by versions
+before this check carry no generation and keep working until the account's
+password first changes.
+
+The proxy also notices a password that was changed at the mail server. When the
+server refuses the stored password three times in a row (when the push IDLE
+worker reconnects, or the pool opens a new connection), the stored credentials
+are marked refused: the proxy stops logging in with them, every token issued
+before is answered `401` and its event streams end, and the account's push
+subscriptions end, so its push IDLE worker stops. After a refusal the
+stored password is tried again only two and a half minutes later, so the three
+refusals span at least five minutes and a server that refuses logins for a
+moment marks nobody. After the first refusal, one request made after it may
+try once right away, so a moment's hiccup does not fail new connections for
+minutes; if that try is refused too, requests that need a new connection fail
+without a login until the five minutes are up. The IDLE worker keeps the
+spacing. The mark is kept in the database across restarts and cleared
+by the next successful sign-in; the push worker starts again once the client
+subscribes again. A
+server that cannot be reached, or answers "try again later" (`UNAVAILABLE`,
+`SERVERBUG`, `INUSE`, `LIMIT`, or `CONTACTADMIN`, which Stalwart sends for a
+store error), is not a refusal and is retried with backoff, at most once a
+minute.
+
+`POST /api/logout` with `Authorization: Bearer <token>` ends that one token,
+closes the event streams opened with it, and answers `204`; the account's other
+sessions and their streams stay. Ended tokens are
+kept in the database until they would have expired, so a restart does not
+bring them back.
+
 `provider` is the key into `providers.json`. When omitted, the proxy picks it
 from the email domain of `username` (see [Provider selection](#provider-selection)),
 falling back to `DEFAULT_PROVIDER`. For OAuth providers, pass `accessToken`
 instead of `password` and the proxy will use `XOAUTH2`.
+
+Every field is a string: `username` (up to 512 characters), `password` or
+`accessToken`, an optional `provider` that must be a key of `providers.json`,
+and an optional `mech` (`PLAIN`, `LOGIN` or `XOAUTH2`). Any other body is
+answered `400`. A failed login is answered `401` without the mail server's
+reply, which goes to the log instead.
 
 ### HTTP Basic
 
@@ -230,22 +349,91 @@ The first request in a 5 minute window costs one IMAP probe; subsequent
 requests reuse the cached account. Useful for compliance suite runs and
 servers that already terminate auth at a reverse proxy.
 
+The cache is kept in memory and keyed by the decoded user name and password,
+so every spelling of one header shares an entry. A lapsed entry is kept for a
+day as a sign that a client re-validating it signed in before (see
+[Login limits](#login-limits)), then forgotten; the cache holds at most 10,000
+entries and drops the ones validated longest ago first.
+
+A `401` offers Basic (`WWW-Authenticate: Basic realm="legacy-proxy", Bearer`)
+only to callers that are not browsers. A request that carries an `Origin`
+header or any `Sec-Fetch-*` header (a page's fetch, or a browser opening the
+URL directly) is offered `Bearer` alone, so a browser never puts up its own
+password prompt for the proxy; a web client that sends Basic credentials in the
+`Authorization` header itself is still accepted.
+
 Basic auth carries no explicit provider, so the proxy selects one from the
 email domain of the username (see [Provider selection](#provider-selection)).
 This is what lets a JMAP client like the Bulwark webmail front several IMAP
 backends through one proxy without any client-side change: the user just types
 their email, and the domain routes them to the right provider.
 
+### Login limits
+
+Every login the proxy makes at the mail server for a caller without a session
+(`/api/login` and HTTP Basic) is checked first:
+
+- 10 failed logins for one user name from one client address within 15 minutes
+  hold further logins for that pair, and 50 failed logins from one address,
+  across user names, hold the address. A held login is answered `429` with
+  `Retry-After`, and nothing is sent to the mail server, the right password
+  included, until the oldest of those failures is 15 minutes old. A successful
+  login clears its pair's count.
+- Only a refusal of the credentials counts. A mail server that cannot be
+  reached, or answers "try again later", does not.
+- At most 20 such logins run at once; more wait up to 5 seconds and are then
+  answered `503`. A Basic client re-validating a login the proxy validated
+  before (every 5 minutes, when its cache entry lapses) uses 20 slots of its
+  own, so first logins from unknown callers cannot keep signed-in clients
+  waiting. One re-validation runs per user name and password at a time, and
+  requests with the same credentials from any address wait for it; one account
+  re-validates at most 3 logins at once, and a fourth is answered `503` with
+  `Retry-After`.
+- A held pair gets `429` for HTTP Basic even when the header is in the 5-minute
+  cache or a login for it is still running; the same header from another
+  address is a different pair and keeps working. A Basic client that shares an
+  address with someone who keeps failing (one NAT, one IPv6 /64, or everyone
+  behind a reverse proxy without `TRUST_PROXY`) is held with them.
+- Requests with a Bearer token are not limited, so a user with a session keeps
+  working while their login is held.
+- A request with a valid Gmail bridge password or sign-in token is never
+  limited and takes no login slot. Failed bridge lookups on the JMAP routes
+  have a budget of their own: the first 50 from one address within 15 minutes
+  are answered `401`, further ones `429` with `Retry-After` until the oldest is
+  15 minutes old. They never hold mail logins from that address, and a valid
+  bridge login is never held.
+- The bridge's `/oauth/token` is not limited: every refused request gets its own
+  `400` or `401`, however many came before. A mail client's server redeems
+  refresh tokens for all its users from one address, so a hold there would
+  answer users whose sign-in ended with `429` instead of telling them to sign in
+  again; codes and tokens are 256-bit random values, so there is nothing to
+  guess.
+
+The counters live in memory, are bounded in size and start from zero when the
+proxy restarts. IPv6 clients are counted per /64. The limits count by client
+address, so behind a reverse proxy set `TRUST_PROXY` (see
+[Configuration](#configuration)): without it every caller has the reverse
+proxy's address and all of them share one budget. The same goes for a webmail in
+front of the proxy, which checks every user's sign-in from its own server: put
+the webmail server's address in `TRUST_PROXY` too.
+
 ### Provider selection
 
-Every login resolves to exactly one provider key from `providers.json`, in this
-order:
+Every login resolves to exactly one provider, in this order:
 
 1. an explicit `provider` in the `/api/login` body, if present;
-2. the provider whose `domains` list contains the username's email domain
-   (case-insensitive). This mirrors RFC 8620 §2.2, which uses the email domain
-   as the routing key for service autodiscovery;
-3. `DEFAULT_PROVIDER` otherwise.
+2. the provider in `providers.json` whose `domains` list contains the
+   username's email domain (case-insensitive). This mirrors RFC 8620 §2.2,
+   which uses the email domain as the routing key for service autodiscovery;
+3. with [discovery](#discovery) turned on, the mail servers the domain
+   publishes itself;
+4. `DEFAULT_PROVIDER` otherwise.
+
+If none of these gives a provider (the domain is not listed, discovery is off
+or finds nothing, and `DEFAULT_PROVIDER` names no entry in `providers.json`),
+the login is answered `401` and counts as a failed login. The log says
+`login refused: the email domain is not in providers.json ...` with the
+domain.
 
 Give each provider a `domains` array to enable step 2:
 
@@ -259,6 +447,77 @@ Give each provider a `domains` array to enable step 2:
 See `providers.two-servers.example.json` for a full two-provider catalogue.
 If two backends share one email domain, that domain can only map to a single
 provider. Use the explicit `/api/login` `provider` field for the exception.
+
+### Discovery
+
+Discovery finds the IMAP and SMTP servers of an email domain that
+`providers.json` does not list, so users on their own domain at a regular
+hoster can sign in without the operator adding every domain. It is off by
+default. Turn it on with `DISCOVERY`:
+
+```bash
+DISCOVERY=autoconfig,srv
+# optional: only use mail servers under these domains
+DISCOVERY_ALLOWED_HOSTS=hoster.net,mail.example.org
+```
+
+The sources are tried in this order, whatever order `DISCOVERY` lists them in.
+The first one that gives both an IMAP and an SMTP server wins:
+
+1. `autoconfig`: the Mozilla autoconfig file at
+   `https://autoconfig.<domain>/mail/config-v1.1.xml`, then at
+   `https://<domain>/.well-known/autoconfig/mail/config-v1.1.xml`. The
+   proxy does not ask the Thunderbird ISP database.
+2. `srv`: the RFC 6186 SRV records `_imaps._tcp` and `_imap._tcp` for IMAP,
+   and `_submissions._tcp` and `_submission._tcp` for SMTP, by priority and
+   weight.
+
+Discovery runs before `DEFAULT_PROVIDER`, because `DEFAULT_PROVIDER` is
+`generic` unless set, so a default nearly always exists. A domain that is
+listed in `providers.json` never runs discovery. If the server behind
+`DEFAULT_PROVIDER` hosts domains of its own, list them in its `domains` when
+you turn discovery on, or their users may be sent to the servers their domain
+publishes. Users who type a name without `@` always get `DEFAULT_PROVIDER`.
+
+A discovered provider is used like an entry in `providers.json`, with IMAP and
+SMTP only: no ManageSieve (vacation replies) and no CardDAV. Accounts on it are
+stored under the key `discovered:<domain>`. Once the mail server accepts a
+login, the provider is kept in the database, so the domain's accounts keep
+working after a restart and while discovery has no answer. A later discovery
+that finds other servers replaces it after the next successful login. With
+`DISCOVERY` unset, kept providers are not used. If you later add the domain to
+`providers.json`, its users get new accounts under that provider's key, as
+with any provider change.
+
+The proxy is public, so what a domain publishes is not trusted:
+
+- Only encrypted servers are taken: IMAP with implicit TLS or STARTTLS on any
+  port, and SMTP submission with implicit TLS on port 465 or STARTTLS on port
+  587. Certificates must be valid for the host name.
+- Every host must be a plain host name. In autoconfig files `%EMAILDOMAIN%`
+  in a host name is filled in; other placeholders, IP addresses and ports are
+  refused. The login name may be `%EMAILADDRESS%` (the default) or
+  `%EMAILLOCALPART%`; servers that ask for any other login name are skipped.
+- Every host, the autoconfig web servers included, must resolve to public
+  addresses only. A host with any private, loopback, link-local, multicast or
+  reserved address is refused. The same check as for push URLs is used.
+- Each IMAP and SMTP connection to a discovered server resolves the host
+  again, checks the address, and connects to that address with the host name
+  kept for the certificate check. A name that changes its address between the
+  check and the connect reaches nothing else.
+- `DISCOVERY_ALLOWED_HOSTS`, when set, limits the IMAP and SMTP hosts to the
+  listed names and the names below them (`hoster.net` allows
+  `imap.hoster.net`). It does not limit where the autoconfig file is fetched
+  from. Kept providers that no longer match are not used.
+- The autoconfig fetch has a 5 second timeout and reads at most 64 KB. It
+  follows redirects only to https on the same host and port. DNS lookups time
+  out after 3 seconds, and one domain's whole discovery after 10 seconds.
+- Answers are cached in memory per domain: found servers for an hour, nothing
+  found for 5 minutes, at most 1,000 domains. Logins for one domain at the same
+  time share one discovery.
+- Discovery runs only after a login took a login slot, and a login that finds
+  no provider counts as a failed login (see [Login limits](#login-limits)), so
+  a caller can't make the proxy look up domains without limit.
 
 ### Gmail
 
@@ -329,7 +588,11 @@ Self-service onboarding: the first successful consent for an account issues a br
 password, and the result page shows server, username and password exactly once,
 bound to that browser and expiring after two minutes. Reconnecting later (for example
 after a revoked grant or Testing's seven-day expiry) keeps the existing password
-unless "Issue a new bridge password" is ticked, which replaces it. A pending consent
+unless "Issue a new bridge password" is ticked, which replaces it and signs every
+device out: the previous password stops working, and in the same step every sign-in
+token and every push subscription of the account are deleted and its open event
+streams end. That is what to do after losing a device; each device then signs in again
+and sets push up again. A pending consent
 lives in an encrypted, browser-bound cookie rather than in server memory, so abandoned
 or scripted starts cannot block other users. `npm run gmail:password` remains
 available for operators.
@@ -351,20 +614,27 @@ account whose Gmail access is already stored signs in without a consent screen. 
 other account is sent to Google's consent once, and its grant is stored as by
 **Connect Gmail**. The client then gets a single-use code, valid for a minute, and
 exchanges it at `/oauth/token` for a bridge access token (`gmat_…`, one hour, Bearer
-only) and a refresh token (`gmrt_…`). The refresh token lasts while it keeps being
-used, up to 180 days between uses. `/oauth/revoke` ends a refresh token and the
-access tokens under it. Only hashes of these tokens are stored. They are separate
-from the bridge password: every signed-in client has its own, signing in again
-revokes nothing, and disconnecting the account deletes them all. Google tokens never
+only) and a refresh token (`gmrt_…`). Every refresh answers with a new refresh token,
+which the client stores in place of the old one. The token that was used still answers
+for 60 seconds after its first use, so two tabs refreshing together both carry on and a
+lost answer can be asked for again, but at most three times in all. A fourth try inside
+the minute, or any try after it, is refused and every token of that sign-in stops
+working (a copy of it is in use); the account's other sign-ins carry on. A refresh
+token unused for 180 days lapses, and a sign-in ends 365 days after it was made,
+however often it was refreshed: the user then signs in again. `/oauth/revoke` with a
+refresh token ends its sign-in. Only keyed hashes of these tokens are stored (see [Data at rest](#data-at-rest)). They are separate
+from the bridge password: every signed-in client has its own and signing in again
+revokes nothing. Issuing a new bridge password and disconnecting the account delete
+them all. Google tokens never
 leave the bridge.
 
 In Bulwark, give the bridge's server entry an OAuth client ID equal to the
 registered `id`, and optionally a button label such as "Sign in with Google".
 
-Tokens are encrypted with the existing `VAULT_KEY` in `DATA_DIR/gmail.sqlite3`.
-The same database caches metadata, message bodies and attachment bytes in plaintext;
-protect `DATA_DIR` and its backups. Cached values expire and are bounded to 256 MiB
-of logical data per account (SQLite may retain free pages).
+The Google grant, cached mail (metadata, message bodies, attachment bytes) and
+uploads are sealed with `VAULT_KEY` in `DATA_DIR/gmail.sqlite3`; see
+[Data at rest](#data-at-rest) for what stays in clear. Cached values expire and are
+bounded to 256 MiB of logical data per account (SQLite may retain free pages).
 Google Testing refresh tokens with Gmail scopes expire after seven days; reconnect
 when consent expires or is revoked.
 
@@ -398,12 +668,18 @@ npm run gmail:password -- tester@gmail.com /private/path/jmap-login.json
 ```
 
 The file contains `serverUrl`, `username` and `password` for the client's custom
-JMAP account. Only a SHA-256 hash of this randomly generated password is stored.
-Reissuing it immediately revokes the previous bridge password. Basic auth with
+JMAP account. Only a keyed hash of this randomly generated password is stored.
+Reissuing it immediately revokes the previous bridge password and signs every device
+out the same way as the page does: sign-in tokens and push subscriptions of the account
+are deleted. Event streams the running server holds open for the account end within
+five minutes. Basic auth with
 that username/password or Bearer auth with the bridge password is supported;
 Google tokens stay on the server. Only passwords starting with `gmap_` select the
 Gmail API backend; any other password for the same address, such as an IMAP App
-Password, is handled by the regular IMAP backend. Removing the email from the
+Password, is handled by the regular IMAP backend. A credential that starts with
+`gmap_`, `gmat_` or `gmrt_` and is not a valid bridge login (a sign-in token sent
+as a Basic password, a refresh token sent as a Bearer token, a revoked one) is
+answered `401` and is never offered to an IMAP server, on `/api/login` neither. Removing the email from the
 allowlist and restarting also blocks access, including to cached data.
 
 Expose `/jmap`, `/jmap/*` and `/.well-known/jmap` alongside the OAuth routes at
@@ -595,7 +871,8 @@ streams; addresses and message contents are never logged.
 With push configured the backend also accepts `PushSubscription/get` and
 `PushSubscription/set` (RFC 8620 §7.2), which is what a webmail needs for system
 notifications while every tab is closed. A subscription must use an `https` URL
-(typically a push relay that forwards to the browser's push service); the bridge
+on a public address (typically a push relay that forwards to the browser's push
+service), checked and connected to as on the IMAP backend; the bridge
 POSTs a `PushVerification` to it on create and only delivers once the client
 returns that code through an update. Expiry defaults to 90 days and is capped at
 a year, at most 20 subscriptions per account, and `keys` are accepted but never
@@ -647,7 +924,17 @@ Google setup references: [OAuth web flow](https://developers.google.com/identity
 The proxy only speaks plain HTTP. Put Caddy, Traefik, or nginx in front of it
 and set `PUBLIC_URL` to whatever URL clients see. The Session resource bakes
 URLs from `PUBLIC_URL` into `apiUrl`, `downloadUrl`, `uploadUrl`, and
-`eventSourceUrl`, so a wrong value silently breaks every client.
+`eventSourceUrl`, so a wrong value silently breaks every client. Set
+`TRUST_PROXY` to the reverse proxy's address or network too (see
+[Configuration](#configuration)), so the [login limits](#login-limits) count by
+the client's address and not the reverse proxy's.
+
+With a reverse proxy in front, port 8080 should not be reachable from anywhere
+else: a caller that bypasses the reverse proxy skips its TLS. The compose files
+publish it on `127.0.0.1` only, which is enough for a reverse proxy on the same
+host; one in another container reaches the proxy over their shared Docker
+network and needs no published port at all. Publish it on all interfaces
+(`"8080:8080"`) only when nothing is in front.
 
 ## Configuration
 
@@ -660,16 +947,107 @@ URLs from `PUBLIC_URL` into `apiUrl`, `downloadUrl`, `uploadUrl`, and
 | `SESSION_HMAC_KEY`         | required                           | base64 of 32 bytes; HMAC-SHA-256 over session tokens |
 | `DEFAULT_PROVIDER`         | `generic`                          | provider key when `/api/login` omits one             |
 | `PROVIDERS_FILE`           | `/etc/legacy-proxy/providers.json` | provider catalogue                                   |
+| `DISCOVERY`                | unset (off)                        | `autoconfig`, `srv` or both; see [Discovery](#discovery) |
+| `DISCOVERY_ALLOWED_HOSTS`  | unset (every public host)          | host names discovered mail servers must be under     |
 | `LOG_LEVEL`                | `info`                             | pino level                                           |
-| `MAX_CONCURRENT_REQUESTS`  | `10`                               | advertised on `coreCapabilityProps`                  |
-| `MAX_OBJECTS_IN_GET`       | `500`                              | advertised on `coreCapabilityProps`                  |
-| `MAX_OBJECTS_IN_SET`       | `500`                              | advertised on `coreCapabilityProps`                  |
+| `MAX_CONCURRENT_REQUESTS`  | `10`                               | per account, advertised and enforced (see below)     |
+| `MAX_OBJECTS_IN_GET`       | `500`                              | advertised and enforced (see below)                  |
+| `MAX_OBJECTS_IN_SET`       | `500`                              | advertised and enforced (see below)                  |
 | `MAX_SIZE_UPLOAD`          | `50_000_000` (50 MB)               | upload endpoint body limit, advertised in caps       |
+| `MAX_UPLOAD_STORAGE_PER_ACCOUNT` | `100_000_000` (100 MB)       | pending uploads one account may have stored          |
 | `MAX_SIZE_REQUEST`         | `10_000_000` (10 MB)               | JMAP POST body limit, advertised in caps             |
 | `MAX_CALLS_IN_REQUEST`     | `64`                               | per-envelope method-call cap                         |
 | `JMAP_DEBUG`               | unset                              | set to `1` to log every request/response shape       |
 | `LOG_SUBMISSION_ADDRESSES` | unset                              | set to `1` to log sender and recipients of each send |
-| `PUSH_ALLOW_PRIVATE_URLS`  | unset                              | set to `1` to allow push URLs on private networks    |
+| `PUSH_ALLOW_PRIVATE_URLS`  | unset                              | set to `1` to allow push URLs on private networks and plain `http` (IMAP backend) |
+| `TRUST_PROXY`              | unset                              | reverse proxy addresses or ranges; see below         |
+
+The limits the Session resource advertises are the ones the proxy enforces:
+
+- A `/get` with more `ids` than `MAX_OBJECTS_IN_GET` (counted after result
+  references are resolved; `SearchSnippet/get` counts `emailIds`, `Email/parse`
+  counts `blobIds`) and a `/set` whose `create`, `update` and `destroy` together
+  exceed `MAX_OBJECTS_IN_SET` (`Email/copy` counts `create`, `Email/import`
+  counts `emails`) are answered `requestTooLarge` before the method runs.
+  `ids: null` is left to the method.
+- A `POST /jmap` while the account already has `MAX_CONCURRENT_REQUESTS`
+  requests running is answered `400` with the `urn:ietf:params:jmap:error:limit`
+  problem and `"limit": "maxConcurrentRequests"`, before any method runs, so the
+  client can retry it.
+- Uploads: one account may have at most `MAX_UPLOAD_STORAGE_PER_ACCOUNT` bytes
+  of pending uploads stored (they expire after 24 hours). An upload past that is
+  answered `413` with the `urn:ietf:params:jmap:error:limit` problem and
+  `"limit": "maxUploadStoragePerAccount"`.
+- Event streams: at most 10 open per account. The eleventh closes the oldest.
+
+The Gmail backend advertises and enforces its own object limits (100 per get,
+20 per set).
+
+`TRUST_PROXY` names the reverse proxies whose `X-Forwarded-For` entries the
+proxy believes, as a comma-separated list of IP addresses and CIDR ranges. The
+[login limits](#login-limits) count by the client address this gives:
+
+- Unset, empty, `false`, `0`, `no` or `off`: the socket's address is the
+  client's. Behind a reverse proxy that is the proxy's address, so everyone
+  behind it shares one budget: ten wrong passwords from anyone hold that user
+  name for everyone, and 50 hold every login. Docker's userland proxy (Docker
+  Desktop, published IPv6 ports) hides client addresses the same way.
+- The reverse proxy's own address or network: a request that arrives from one
+  of them is counted by the address that proxy appended to `X-Forwarded-For`
+  (Caddy and Traefik do this by default, nginx with
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for`). A request
+  from any other address is counted by its own address, whatever header it
+  sends.
+
+A reverse proxy on the same host, with the proxy listening on loopback
+(`LISTEN_HOST=127.0.0.1`, or the compose files' `127.0.0.1` port):
+
+```bash
+TRUST_PROXY=127.0.0.1,::1
+```
+
+A reverse proxy in front of the container: requests reach the container from
+its Docker network, whether the reverse proxy is another container on that
+network or runs on the host and uses the published port (Docker forwards those
+from the network's gateway). Trust that network's range, which
+`docker network inspect <network> --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}'`
+prints (compose names the network after the folder: `legacy-proxy_default` in
+the quickstart):
+
+```bash
+TRUST_PROXY=172.18.0.0/16
+```
+
+A reverse proxy on another host: put that host's address in `TRUST_PROXY`, and
+publish port 8080 on the address that host reaches, not on all interfaces (for
+example `"10.0.0.5:8080:8080"` in the compose file, with `TRUST_PROXY=10.0.0.4`).
+
+A webmail in front of the proxy: Bulwark checks every sign-in from its own
+server and names the user's address in `X-Forwarded-For`, so all its users reach
+the proxy from the webmail server's address. Put that address in `TRUST_PROXY`
+as well, next to any reverse proxy, and run the webmail itself behind a reverse
+proxy it trusts, so the address it passes on is the user's. For a webmail on
+10.0.0.7 and a reverse proxy on the proxy's own host:
+
+```bash
+TRUST_PROXY=127.0.0.1,::1,10.0.0.7
+```
+
+Without it, 50 wrong passwords through the webmail within 15 minutes hold every
+sign-in that goes through it, for every user.
+
+Private, loopback and link-local ranges may be given whole (`10.0.0.0/8`,
+`172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `127.0.0.0/8`,
+`169.254.0.0/16`, `fc00::/7`, `fe80::/10`, `::1`). Ranges in public space may be
+at most a `/8` for IPv4 and a `/32` for IPv6; no reverse proxy's network is
+larger. Anything else stops the proxy at start with one line that says what to
+write instead: a hop count such as `1` (the proxy couldn't tell the reverse
+proxy from a caller that reaches port 8080 directly and writes its own header),
+`true` or `yes`, a wider public range, an IPv6 range that covers
+IPv4-mapped addresses (`::ffff:0:0/96`; write the IPv4 address or range
+itself), entries that together cover every address, a host name, or an empty
+entry. If you set `TRUST_PROXY=1` or `TRUST_PROXY=true` before, replace it with
+the reverse proxy's address or network when you upgrade.
 
 `providers.example.json` ships entries for Gmail and a generic
 `$IMAP_HOST` / `$SMTP_HOST` / `$SIEVE_HOST` / `$CARDDAV_HOST` template.
@@ -678,6 +1056,123 @@ methods will then either return empty results or, for vacation, reject with
 the underlying ManageSieve error. An optional `domains` array on a provider
 opts it into domain-based [provider selection](#provider-selection);
 `providers.two-servers.example.json` shows two providers wired up that way.
+CardDAV logs in with the user's mail credentials. When the DAV server wants
+a different login (mailbox.org app passwords, for example, are scoped to one
+service), set `username`, `password` and `forUser` on the `carddav` entry:
+
+```json
+"carddav": { "host": "dav.mailbox.org", "port": 443, "secure": true,
+             "username": "$DAV_USERNAME", "password": "$DAV_PASSWORD",
+             "forUser": "me@example.org" }
+```
+
+A provider's settings apply to everyone who logs in through it, so the DAV
+login is used only for the mail login named in `forUser`; everyone else keeps
+their own. Setting some of the three keys but not all is an error.
+
+### Encryption to the mail server
+
+Each `imap`, `smtp` and `sieve` entry in `providers.json` says how the proxy
+reaches that server:
+
+- `"secure": true`: implicit TLS from the first byte (IMAP 993, SMTP 465).
+- `"starttls": true`: a plain connection that must be upgraded with STARTTLS
+  before the proxy logs in. If the server does not offer STARTTLS, or the
+  upgrade fails, the connection is dropped and no credentials are sent.
+- neither: a plain connection, and the password crosses the network in clear.
+
+When `secure` is left out it means implicit TLS for IMAP, implicit TLS on port
+465 for SMTP, and plain for ManageSieve; with `"starttls": true` it means plain
+plus the required upgrade. `"secure": true` together with `"starttls": true` is
+a configuration error. For `carddav`, `"secure": true` means https; anything
+else means Basic auth over plain http.
+
+A plain connection is accepted only when the host is loopback (`localhost`,
+`127.0.0.0/8`, `::1`) or the entry says `"allowPlaintext": true`. The providers
+file is checked at start, and an entry that would send a password in clear stops
+the proxy with a message that names the provider and the service. An existing
+deployment with such an entry (IMAP on 143 with `"secure": false`, or SMTP on
+587 without `"starttls": true`, which used to upgrade only when the server
+offered it) has three ways out:
+
+1. implicit TLS: `"secure": true` on the server's TLS port;
+2. required STARTTLS: `"starttls": true`, with `"secure": false` or no `secure`;
+3. a plain connection on purpose: `"allowPlaintext": true`, for a server on a
+   network you trust.
+
+### Data at rest
+
+Everything lives in `DATA_DIR`: `proxy.db` for the IMAP backend and
+`gmail.sqlite3` for the Gmail bridge. Both files are readable and writable by
+the proxy's user only (mode 0600): they are created that way and set to it at
+every start. Where the volume doesn't support file modes (some network or
+Windows mounts), the proxy logs one warning naming the files and starts anyway;
+restrict access to `DATA_DIR` there in another way. On Windows the folder's
+permissions decide. Protect `DATA_DIR` and its backups anyway, because not
+everything in them is sealed.
+
+Sealed with AES-256-GCM: the stored mail credentials of each IMAP account, and on
+the Gmail bridge the Google grant, the cache and uploaded files. Each table has a
+key of its own derived from `VAULT_KEY` (HKDF-SHA256), and every value is bound
+to its row: the table, the account and the row's key go in as associated data, so
+a value copied into another account's row does not open there. Values sealed by
+earlier versions (with `VAULT_KEY` itself and no binding) are rewritten on the
+first start of this version, in one transaction per database: stored IMAP
+credentials and Google grants are sealed again for their row (users stay signed
+in), Gmail cache entries are dropped and fetched again, and uploads stored in
+clear are sealed for their row. That happens once; afterwards a value in the
+earlier format opens nowhere, also one copied in from an old backup. The start
+that rewrites anything logs one warning per database with how many values of
+each kind it rewrote (no values, no key): expected once after the upgrade or
+after restoring an old backup. If it shows up at any other time, find out what
+was written into `DATA_DIR`.
+
+In clear: the IMAP backend's caches of message metadata (envelope, structure,
+headers), previews and attachment bytes, and its pending uploads; on the Gmail
+bridge the profile and label snapshot, draft and send-ledger records, scheduled
+sends with their recipients, and push subscription URLs. Bridge passwords and
+sign-in tokens are stored only as keyed hashes: an HMAC-SHA256, under a key derived
+from `VAULT_KEY`, of the secret's SHA-256, with a MAC that ties each row to its
+account, its sign-in date and its expiry. Without the key nobody can write a row
+that a password or token of their choosing opens, or move their own row to
+another account. The first start of this version keys the plain SHA-256 hashes
+earlier versions stored, so existing bridge passwords and sign-ins keep working.
+
+Each database keeps a value sealed under the key. The proxy checks both databases
+against `VAULT_KEY` before it opens either. A key that opens neither that value
+nor any stored credential of a database that holds sealed data stops the start
+with one line, `legacy-proxy: VAULT_KEY does not open the sealed values in
+<file>: ...`, and no file is changed; `npm run gmail:password` stops the same
+way. A database that holds nothing sealed takes whatever key it is started with,
+so a mistyped key on a fresh or empty database is simply replaced by the right
+one at the next start.
+
+Keep `VAULT_KEY` safe and apart from the backups of `DATA_DIR`: a backup stored
+together with its key gives whoever takes it everything the proxy sealed. Without
+the key nothing sealed can be restored: every IMAP user signs in again, every
+Gmail account reconnects at `/auth/google/start` and gets a new bridge password,
+every bridge sign-in signs in again, the Gmail cache is fetched again and
+pending uploads are attached again. To start over without the key,
+move `proxy.db` and `gmail.sqlite3` out of `DATA_DIR`.
+
+### Upgrading and rolling back
+
+- The first start of this version rewrites what earlier versions sealed and keys
+  the hashes of bridge passwords and sign-in tokens (see above); nothing else to
+  do.
+- Gmail bridge sign-ins made before the upgrade are dated at the upgrade, so all
+  of them end in the same minute one year after it; those users then sign in
+  again.
+- Rolling back to an earlier version: it can't open what this version sealed, so
+  IMAP users sign in again, Gmail accounts reconnect, the cache refills, and
+  uploads from the last day are attached again. It doesn't find this version's
+  keyed hashes either: bridge passwords must be issued again and bridge
+  sign-ins sign in again. (The retired refresh tokens this version keeps, up to
+  180 days so that a copy can be recognised, are among them: an earlier version
+  doesn't rotate refresh tokens and would accept them again if it could find
+  them.) Coming back to this version after that: what the earlier version sealed
+  or issued in the meantime doesn't open (sign in, reconnect, issue a bridge
+  password, attach again).
 
 ## Tests
 

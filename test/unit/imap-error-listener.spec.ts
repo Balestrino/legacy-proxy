@@ -4,7 +4,7 @@
 
 import net from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
-import { isImapTemporaryFailure, openImap } from "../../src/imap/client.js";
+import { isCredentialRefusal, openImap } from "../../src/imap/client.js";
 
 let server: net.Server | null = null;
 afterEach(() => {
@@ -34,9 +34,12 @@ function startServer(): Promise<net.Server> {
 
 describe("openImap", () => {
   it("distinguishes network and capacity failures from rejected credentials", () => {
-    expect(isImapTemporaryFailure(Object.assign(new Error("read ETIMEDOUT"), { code: "ETIMEDOUT" }))).toBe(true);
-    expect(isImapTemporaryFailure({ authenticationFailed: true, responseStatus: "NO", responseText: "Maximum number of connections from user+IP exceeded" })).toBe(true);
-    expect(isImapTemporaryFailure({ authenticationFailed: true, responseStatus: "NO", responseText: "Authentication failed" })).toBe(false);
+    expect(isCredentialRefusal(Object.assign(new Error("read ETIMEDOUT"), { code: "ETIMEDOUT" }))).toBe(false);
+    // Dovecot refuses a login over mail_max_userip_connections with a plain NO.
+    expect(isCredentialRefusal({ authenticationFailed: true, responseStatus: "NO", responseText: "Maximum number of connections from user+IP exceeded (mail_max_userip_connections=10)" })).toBe(false);
+    expect(isCredentialRefusal({ authenticationFailed: true, responseStatus: "NO", serverResponseCode: "LIMIT", responseText: "Too many" })).toBe(false);
+    expect(isCredentialRefusal({ authenticationFailed: true, responseStatus: "NO", responseText: "Authentication failed" })).toBe(true);
+    expect(isCredentialRefusal({ authenticationFailed: true, responseStatus: "NO", serverResponseCode: "AUTHENTICATIONFAILED", responseText: "Invalid credentials" })).toBe(true);
   });
   it("leaves no client without an error listener", async () => {
     server = await startServer();

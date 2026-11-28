@@ -12,31 +12,6 @@ export function pilotAllowsImap(username: string): boolean {
   return allowed.includes(username.toLowerCase()) && username.includes("@");
 }
 
-export class AuthFailures {
-  private failures = new Map<string, number[]>();
-  private pending = new Set<string>();
-  private global: number[] = [];
-  constructor(private now = () => Date.now()) {}
-  begin(username: string): boolean {
-    const now = this.now();
-    for (const [key, times] of this.failures) {
-      const recent = times.filter(t => t > now - 600_000);
-      if (recent.length) this.failures.set(key, recent);
-      else this.failures.delete(key);
-    }
-    this.global = this.global.filter(t => t > now - 60_000);
-    if (this.pending.has(username) || (this.failures.get(username)?.length ?? 0) >= 5 || this.global.length >= 30) return false;
-    this.pending.add(username);
-    this.global.push(now);
-    return true;
-  }
-  finish(username: string, success: boolean | null): void {
-    this.pending.delete(username);
-    if (success) this.failures.delete(username);
-    else if (success === false) this.failures.set(username, [...(this.failures.get(username) ?? []), this.now()]);
-  }
-}
-
 export function installPilotGuards<L extends FastifyBaseLogger>(app: FastifyInstance<RawServerDefault, RawRequestDefaultExpression, RawReplyDefaultExpression, L>, cfg: AppConfig): void {
   if (!pilotEnabled()) return;
   const origins = new Set((process.env.CORS_ORIGINS ?? "").split(",").filter(Boolean));
@@ -58,7 +33,8 @@ export function installPilotGuards<L extends FastifyBaseLogger>(app: FastifyInst
     reply.header("Cache-Control", "no-store");
     reply.header("X-Content-Type-Options", "nosniff");
     if (req.headers.origin && !origins.has(req.headers.origin)) return reply.code(403).send({ error: "origin not allowed" });
-    if (pathname === "/api/login") return reply.code(403).send({ error: "IMAP bearer sessions are disabled; use Basic authentication" });
+    // Both routes exist only for bearer sessions; /api/logout reads the token itself, not through authn.
+    if (pathname === "/api/login" || pathname === "/api/logout") return reply.code(403).send({ error: "IMAP bearer sessions are disabled; use Basic authentication" });
     if (pathname === "/healthz") return;
     const now = Date.now();
     for (const [key, value] of buckets) if (now - value.at >= 60_000) buckets.delete(key);
