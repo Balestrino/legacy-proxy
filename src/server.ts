@@ -9,6 +9,7 @@ import { log } from "./util/log.js";
 import { pilotEnabled, pilotAllowsImap, installPilotGuards } from "./util/pilot.js";
 import { logLimitRefusal, type LimitDetail } from "./util/refusalLog.js";
 import { AccountSlots } from "./util/accountSlots.js";
+import { downloadWhenVisible } from "./imap/download.js";
 import { corsOptions, fromBrowser } from "./util/cors.js";
 import { Store } from "./state/store.js";
 import { ImapPool } from "./imap/pool.js";
@@ -727,15 +728,10 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
         release();
         return reply.code(404).send({ error: "blob not found" });
       }
-      const dl = await client.download(
-        `${emailParts.uid}`,
-        parsed.partId ?? undefined,
-        { uid: true },
-      );
-      // imapflow answers `{}` rather than null when the FETCH came back
-      // without the message or part (expunged, or the server could not
-      // produce it), so check for the stream itself.
-      if (!dl?.content) {
+      // Null when the message or part is not there (expunged, or the server
+      // could not produce it), also after a second try: see downloadWhenVisible.
+      const dl = await downloadWhenVisible(client, emailParts.uid, parsed.partId ?? undefined);
+      if (!dl) {
         release();
         log.warn(
           { mailbox: mbox.name, uid: emailParts.uid, partId: parsed.partId ?? null },
