@@ -675,13 +675,26 @@ export class Store {
 
   // Everything the thread index needs, account-wide, ordered by receivedAt
   // ascending (the RFC 8621 §3 thread member order).
-  getThreadIndexRows(accountId: number): ThreadIndexRow[] {
+  iterateThreadIndexRows(accountId: number): Iterable<ThreadIndexRow> {
     return this.prep(
         `SELECT mailbox_id, uidvalidity, uid, thread_id, internaldate
          FROM email_cache WHERE account_id = ? AND thread_id IS NOT NULL
          ORDER BY internaldate ASC, uid ASC`,
       )
-      .all(accountId) as ThreadIndexRow[];
+      .iterate(accountId) as Iterable<ThreadIndexRow>;
+  }
+
+  *iterateThreadMembers(accountId: number, threadIds: string[]): Iterable<ThreadIndexRow> {
+    const uniqueIds = [...new Set(threadIds)];
+    for (let i = 0; i < uniqueIds.length; i += Store.IN_CHUNK) {
+      const chunk = uniqueIds.slice(i, i + Store.IN_CHUNK);
+      yield* this.prep(
+        `SELECT mailbox_id, uidvalidity, uid, thread_id, internaldate
+         FROM email_cache WHERE account_id = ?
+         AND thread_id IN (${chunk.map(() => "?").join(",")})
+         ORDER BY internaldate ASC, uid ASC`,
+      ).iterate(accountId, ...chunk) as Iterable<ThreadIndexRow>;
+    }
   }
 
   getMailboxScan(accountId: number, mailboxId: number): MailboxScanRow | undefined {

@@ -43,25 +43,27 @@ export interface ThreadIndex {
   flagsByEmail: Map<string, Set<string>>;
 }
 
-export interface ThreadCtx {
+export type ThreadCtx = {
   account: AccountRow;
-  client: ImapFlow;
   store: Store;
-  // When present, the scan runs on the account's bulk connection so a
-  // first-time full scan doesn't block interactive JMAP calls.
-  pool?: ImapPool;
-}
+} & (
+  | { pool: ImapPool; client?: ImapFlow }
+  | { pool?: undefined; client: ImapFlow }
+);
 
-interface CachedIndex {
+interface ThreadScan {
   expiresAt: number;
   emailState: number;
   hasFlags: boolean;
-  index: ThreadIndex;
+  flagsByEmail: Map<string, Set<string>>;
 }
 
-const indexCache = new Map<number, CachedIndex>();
+const scanCache = new Map<number, ThreadScan>();
+const indexCache = new Map<number, { scan: ThreadScan; index: ThreadIndex }>();
 const INDEX_TTL_MS = 5_000;
-const inflight = new Map<number, Promise<ThreadIndex>>();
+const inflight = new Map<number, Promise<ThreadScan>>();
+const BACKGROUND_SCAN_INTERVAL_MS = 60_000;
+const nextBackgroundScan = new Map<number, number>();
 
 // Nothing arrived and nothing was expunged since the folder was last scanned.
 export function sameAsLastScan(
@@ -175,12 +177,8 @@ async function syncMailboxScan(
   });
 }
 
-export async function buildThreadIndex(
-  ctx: ThreadCtx,
-  opts: { withFlags?: boolean } = {},
-): Promise<ThreadIndex> {
-  const wantFlags = opts.withFlags === true;
-  const cached = indexCache.get(ctx.account.id);
+async function refreshThreadScan(ctx: ThreadCtx, wantFlags: boolean): Promise<ThreadScan> {
+  const cached = scanCache.get(ctx.account.id);
   const now = Date.now();
   const curState = ctx.store.getState(ctx.account.id, "email");
   if (
@@ -189,7 +187,7 @@ export async function buildThreadIndex(
     cached.emailState === curState &&
     (!wantFlags || cached.hasFlags)
   ) {
-    return cached.index;
+    return cached;
   }
 
   // One build per account at a time: a request that arrives mid-build waits
@@ -197,9 +195,9 @@ export async function buildThreadIndex(
   const running = inflight.get(ctx.account.id);
   if (running) {
     await running.catch(() => {});
-    return buildThreadIndex(ctx, opts);
+    return refreshThreadScan(ctx, wantFlags);
   }
-  const build = rebuildThreadIndex(ctx, wantFlags, curState, now);
+  const build = scanThreadMailboxes(ctx, wantFlags, curState);
   inflight.set(ctx.account.id, build);
   try {
     return await build;
@@ -208,17 +206,17 @@ export async function buildThreadIndex(
   }
 }
 
-async function rebuildThreadIndex(
+async function scanThreadMailboxes(
   ctx: ThreadCtx,
   wantFlags: boolean,
   curState: number,
-  now: number,
-): Promise<ThreadIndex> {
+): Promise<ThreadScan> {
   // Long scans ride the bulk connection so they don't queue behind (or hold
   // up) interactive method calls sharing the request-path connection. The
   // lease is held for the whole scan and returned however this exits.
   const lease = ctx.pool ? await ctx.pool.acquire(ctx.account, "bulk") : null;
-  const client = lease ? lease.client : ctx.client;
+  const client = lease?.client ?? ctx.client;
+  if (!client) throw new Error("thread scan requires an IMAP connection");
   try {
 
     // A fresh LIST reports every folder's UIDVALIDITY, UIDNEXT and count in one
@@ -273,52 +271,96 @@ async function rebuildThreadIndex(
       }
     }
 
-    const index: ThreadIndex = {
-      members: new Map(),
-      byEmail: new Map(),
-      flagsByEmail,
-    };
-    // Rows come back ordered by internaldate ascending (RFC 8621 §3 order).
-    for (const r of ctx.store.getThreadIndexRows(ctx.account.id)) {
-      const eid = encodeEmailId({
-        accountIdx: ctx.account.id,
-        mailboxIdx: r.mailbox_id,
-        uidvalidity: r.uidvalidity,
-        uid: r.uid,
-      });
-      let arr = index.members.get(r.thread_id);
-      if (!arr) {
-        arr = [];
-        index.members.set(r.thread_id, arr);
-      }
-      arr.push(eid);
-      index.byEmail.set(eid, r.thread_id);
-    }
-
-    indexCache.set(ctx.account.id, {
-      expiresAt: now + INDEX_TTL_MS,
+    const scan: ThreadScan = {
+      expiresAt: Date.now() + INDEX_TTL_MS,
       emailState: curState,
       hasFlags: wantFlags,
-      index,
-    });
-    return index;
+      flagsByEmail,
+    };
+    scanCache.set(ctx.account.id, scan);
+    return scan;
   } finally {
     lease?.release();
   }
 }
 
+export async function buildThreadIndex(
+  ctx: ThreadCtx,
+  opts: { withFlags?: boolean } = {},
+): Promise<ThreadIndex> {
+  const scan = await refreshThreadScan(ctx, opts.withFlags === true);
+  const cached = indexCache.get(ctx.account.id);
+  if (cached?.scan === scan) return cached.index;
+
+  const index: ThreadIndex = {
+    members: new Map(),
+    byEmail: new Map(),
+    flagsByEmail: scan.flagsByEmail,
+  };
+  // Rows come back ordered by internaldate ascending (RFC 8621 §3 order).
+  for (const row of ctx.store.iterateThreadIndexRows(ctx.account.id)) {
+    const id = addThreadMember(index.members, ctx.account.id, row);
+    index.byEmail.set(id, row.thread_id);
+  }
+  scan.expiresAt = Date.now() + INDEX_TTL_MS;
+  indexCache.set(ctx.account.id, { scan, index });
+  return index;
+}
+
+function addThreadMember(
+  members: Map<string, string[]>,
+  accountId: number,
+  row: { thread_id: string; mailbox_id: number; uidvalidity: number; uid: number },
+): string {
+  const id = encodeEmailId({
+    accountIdx: accountId,
+    mailboxIdx: row.mailbox_id,
+    uidvalidity: row.uidvalidity,
+    uid: row.uid,
+  });
+  const thread = members.get(row.thread_id);
+  if (thread) thread.push(id);
+  else members.set(row.thread_id, [id]);
+  return id;
+}
+
+function refreshThreadScanInBackground(ctx: ThreadCtx): void {
+  const id = ctx.account.id;
+  const now = Date.now();
+  // A detached scan needs its own bulk lease. Coalesce page loads and allow
+  // a new attempt after the interval even if the last refresh failed.
+  if (!ctx.pool || inflight.has(id) || now < (nextBackgroundScan.get(id) ?? 0)) return;
+  nextBackgroundScan.set(id, now + BACKGROUND_SCAN_INTERVAL_MS);
+  void refreshThreadScan(ctx, false).catch((err: unknown) => {
+    log.warn({ accountId: id, err }, "background thread scan failed");
+  });
+}
+
 export async function threadGet(
   args: ThreadGetArgs,
   ctx: ThreadCtx,
+  options: { fromMessageList?: boolean } = {},
 ): Promise<{ accountId: string; state: string; list: ThreadJson[]; notFound: string[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const list: ThreadJson[] = [];
   const notFound: string[] = [];
   const ids = args.ids ?? [];
-  // Build (or reuse cached) thread membership map across the account.
-  const idx = await buildThreadIndex(ctx);
+  const gmail = ctx.account.kind === "gmail";
+  if (ids.length > 0 && !gmail) await refreshThreadScan(ctx, false);
+  let byThread = readThreadMembers(ctx, ids);
+  if (gmail && ids.length > 0) {
+    // Email/get caches the current message. A known conversation can open
+    // while its cross-folder membership catches up on the bulk connection.
+    // A direct lookup for an unknown conversation still gets one live scan.
+    if (!options.fromMessageList && ids.some((id) => !byThread.has(id))) {
+      await refreshThreadScan(ctx, false);
+      byThread = readThreadMembers(ctx, ids);
+    } else {
+      refreshThreadScanInBackground(ctx);
+    }
+  }
   for (const id of ids) {
-    const members = idx.members.get(id);
+    const members = byThread.get(id);
     if (members && members.length > 0) {
       list.push({ id, emailIds: members });
       continue;
@@ -340,6 +382,14 @@ export async function threadGet(
     list,
     notFound,
   };
+}
+
+function readThreadMembers(ctx: ThreadCtx, ids: string[]): Map<string, string[]> {
+  const members = new Map<string, string[]>();
+  for (const row of ctx.store.iterateThreadMembers(ctx.account.id, ids)) {
+    addThreadMember(members, ctx.account.id, row);
+  }
+  return members;
 }
 
 // Surface for Email/query collapseThreads.

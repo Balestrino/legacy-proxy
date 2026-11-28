@@ -291,7 +291,7 @@ function wantedBodyParts(sel: ReturnType<typeof selectBodies>, opts: BodyFetchOp
 // thread of N messages collapses to one or two round trips.
 async function fetchBodyValuesBatched(
   client: ImapFlow,
-  items: { uid: number; wanted: Map<string, EmailBodyPart> }[],
+  items: { uid: number; raw: RawMeta; wanted: Map<string, EmailBodyPart> }[],
   opts: BodyFetchOpts,
 ): Promise<Map<number, JmapEmail["bodyValues"]>> {
   const cap = opts.maxBodyValueBytes ?? 256_000;
@@ -313,15 +313,19 @@ async function fetchBodyValuesBatched(
   }
 
   for (const g of groups.values()) {
-    const byUid = new Map(g.members.map((m) => [m.uid, m]));
+    const byUid = new Map(g.members.map((m) => [m.uid, m.raw]));
+    const needsFlags = g.members.some((m) => m.raw.flags === null);
     const rawByUid = new Map<number, Map<string, Buffer>>();
     try {
       for await (const msg of fetchByUid(
         client,
         g.members.map((m) => m.uid),
-        { uid: true, bodyParts: g.partIds },
+        { uid: true, flags: needsFlags, bodyParts: g.partIds },
       )) {
-        if (msg.uid != null && msg.bodyParts) rawByUid.set(msg.uid, msg.bodyParts);
+        if (msg.uid == null) continue;
+        if (msg.bodyParts) rawByUid.set(msg.uid, msg.bodyParts);
+        const meta = byUid.get(msg.uid);
+        if (meta && msg.flags) meta.flags = new Set(msg.flags);
       }
     } catch (e) {
       // fall through: members without raw parts get isEncodingProblem below
@@ -330,7 +334,7 @@ async function fetchBodyValuesBatched(
     for (const m of g.members) {
       const bodyParts = rawByUid.get(m.uid);
       const values: JmapEmail["bodyValues"] = {};
-      for (const [partId, part] of byUid.get(m.uid)!.wanted) {
+      for (const [partId, part] of m.wanted) {
         const raw = bodyParts?.get(partId);
         if (!raw) {
           values[partId] = { value: "", isEncodingProblem: true, isTruncated: false };
@@ -482,7 +486,26 @@ export async function fetchEmailsBatch(
     }
   }
 
-  // Flags for cache-served messages: one flags-only FETCH for the whole set.
+  const candidates: ProcessedMeta[] = [];
+  for (const uid of uids) {
+    const raw = raws.get(uid);
+    if (raw) candidates.push(processMeta(account, mailbox, raw));
+  }
+  const wantsBodies =
+    bodyOpts.fetchTextBodyValues === true ||
+    bodyOpts.fetchHTMLBodyValues === true ||
+    bodyOpts.fetchAllBodyValues === true;
+  const wantsPreview = bodyOpts.wantsPreview !== false;
+  const bodyValuesByUid = wantsBodies
+    ? await fetchBodyValuesBatched(
+      client,
+      candidates.map((p) => ({ uid: p.raw.uid, raw: p.raw, wanted: wantedBodyParts(p.sel, bodyOpts) })),
+      bodyOpts,
+    )
+    : new Map<number, JmapEmail["bodyValues"]>();
+
+  // Fetch flags separately only for cached messages whose flags did not come
+  // back with the bodies, including list requests and messages with no text.
   const flagUids = uids.filter((uid) => raws.get(uid)?.flags === null);
   if (flagUids.length > 0) {
     for await (const m of fetchByUid(client, flagUids, { uid: true, flags: true })) {
@@ -492,32 +515,12 @@ export async function fetchEmailsBatch(
     }
   }
 
-  const processed: ProcessedMeta[] = [];
-  for (const uid of uids) {
-    const r = raws.get(uid);
-    // A cache hit whose flags FETCH returned nothing means the message was
-    // expunged; drop it (and the stale row) so the caller reports notFound.
-    if (!r || (r.fromCache && r.flags === null)) {
-      if (r && store) store.deleteEmailCacheUids(account.id, mailbox.id, [uid]);
-      continue;
-    }
-    processed.push(processMeta(account, mailbox, r));
-  }
-
-  const wantsBodies =
-    bodyOpts.fetchTextBodyValues === true ||
-    bodyOpts.fetchHTMLBodyValues === true ||
-    bodyOpts.fetchAllBodyValues === true;
-  const wantsPreview = bodyOpts.wantsPreview !== false;
-
-  let bodyValuesByUid = new Map<number, JmapEmail["bodyValues"]>();
-  if (wantsBodies) {
-    bodyValuesByUid = await fetchBodyValuesBatched(
-      client,
-      processed.map((p) => ({ uid: p.raw.uid, wanted: wantedBodyParts(p.sel, bodyOpts) })),
-      bodyOpts,
-    );
-  }
+  const processed = candidates.filter(({ raw }) => {
+    // A missing response to the flags FETCH means the cached UID is gone.
+    if (raw.flags !== null) return true;
+    store?.deleteEmailCacheUids(account.id, mailbox.id, [raw.uid]);
+    return false;
+  });
 
   const previewByUid = new Map<number, string>();
   for (const p of processed) {

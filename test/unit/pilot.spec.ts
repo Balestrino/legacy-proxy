@@ -80,3 +80,44 @@ it("reserves session capacity even while work is saturated and applies guards to
   expect((await app.inject({ method: "POST", url: "/api/login/" })).statusCode).toBe(403);
   await app.close();
 });
+
+it("bounds background tag counts while keeping a message-list slot free", async () => {
+  vi.stubEnv("PILOT_MODE", "1");
+  const app = Fastify();
+  installPilotGuards(app, { limits: { maxConcurrentRequests: 1, maxCallsInRequest: 2, maxObjectsInGet: 1, maxObjectsInSet: 1 } } as AppConfig);
+  let release!: () => void;
+  let firstStarted!: () => void;
+  let bothStarted!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const firstStart = new Promise<void>((resolve) => { firstStarted = resolve; });
+  const started = new Promise<void>((resolve) => { bothStarted = resolve; });
+  let activeCounts = 0;
+  app.post("/jmap", async (request) => {
+    const { methodCalls } = request.body as { methodCalls: [string, { limit?: number }, string][] };
+    if (methodCalls[0]![1].limit === 1) {
+      if (++activeCounts === 1) firstStarted();
+      else bothStarted();
+      await held;
+    }
+    return { ok: true };
+  });
+  const counts = { methodCalls: [["Email/query", {
+    limit: 1, calculateTotal: true,
+    filter: { operator: "AND", conditions: [{ hasKeyword: "$label:work" }, { notKeyword: "$seen" }] },
+  }, "count"]] };
+  const work = { methodCalls: [["Email/query", { limit: 50 }, "page"]] };
+  const first = app.inject({ method: "POST", url: "/jmap", payload: counts });
+  await firstStart;
+  const second = app.inject({ method: "POST", url: "/jmap", payload: counts });
+  try {
+    await started;
+    const rejected = await app.inject({ method: "POST", url: "/jmap", payload: counts });
+    expect(rejected.statusCode).toBe(429);
+    expect(rejected.json().error).toBe("too many concurrent tag count requests");
+    expect((await app.inject({ method: "POST", url: "/jmap", payload: work })).statusCode).toBe(200);
+  } finally {
+    release();
+    await Promise.all([first, second]);
+    await app.close();
+  }
+});

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { ImapFlow } from "imapflow";
+import type { ImapPool } from "../../src/imap/pool.js";
 import { Store } from "../../src/state/store.js";
 import { emailQuery } from "../../src/jmap/methods/email.js";
 import { encodeMailboxId } from "../../src/mapping/ids.js";
@@ -62,4 +63,42 @@ it("lists mail that arrived while the pooled connection kept its old view", asyn
   store.bumpState(account.id, "email"); // IDLE: EXISTS grew
   expect((await emailQuery(args as never, ctx)).ids).toHaveLength(3);
   expect(noops).toBe(1);
+});
+
+it("finds Gmail drafts on the interactive slot without waiting for a bulk lease", async () => {
+  const account = store.upsertAccount({ slug: "gmail", kind: "gmail", host: "h", username: "u", vault: Buffer.from("v") });
+  const folders = [
+    { path: "INBOX", name: "INBOX" },
+    { path: "Drafts", name: "Drafts" },
+    { path: "[Gmail]/Bozze", name: "Bozze", specialUse: "\\Drafts" },
+  ];
+  const searches: Array<{ mailbox: string; filter: unknown }> = [];
+  const client = {
+    mailbox: {} as { path?: string; uidValidity?: bigint },
+    list: async () => folders.map((folder) => ({
+      ...folder,
+      delimiter: "/",
+      status: { messages: 1, unseen: 0, uidValidity: 1n, uidNext: 4 },
+    })),
+    getMailboxLock: async (mailbox: string) => {
+      client.mailbox = { path: mailbox, uidValidity: 1n };
+      return { release: () => {} };
+    },
+    search: async (filter: unknown) => {
+      searches.push({ mailbox: client.mailbox.path!, filter });
+      return [3];
+    },
+    fetch: async function* () {
+      yield { uid: 3, internalDate: new Date("2026-11-27T00:00:00Z") };
+    },
+  };
+  const pool = {
+    withConnection: async () => { throw new Error("the bulk connection is busy"); },
+  } as unknown as ImapPool;
+  const result = await emailQuery(
+    { accountId: String(account.id), filter: { hasKeyword: "$draft" }, limit: 200 },
+    { account, client: client as unknown as ImapFlow, store, pool },
+  );
+  expect(result.ids).toHaveLength(1);
+  expect(searches).toEqual([{ mailbox: "[Gmail]/Bozze", filter: { gmraw: "in:drafts" } }]);
 });

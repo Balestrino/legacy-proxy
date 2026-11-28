@@ -34,6 +34,19 @@ export interface FilterCondition {
 
 export class UnsupportedFilter extends Error {}
 
+/** Bulwark's background tag counters use limit 1 and calculateTotal. */
+export function isTagCountQuery(args: Record<string, unknown>): boolean {
+  if (args.limit !== 1 || args.calculateTotal !== true || args.collapseThreads === true) return false;
+  const filter = args.filter;
+  if (!filter || typeof filter !== "object") return false;
+  const query = filter as Record<string, unknown>;
+  const conditions = query.operator === "AND" && Array.isArray(query.conditions) ? query.conditions : [query];
+  return conditions.some((condition) =>
+    condition && typeof condition === "object" &&
+    typeof condition.hasKeyword === "string" && condition.hasKeyword.startsWith("$label:"),
+  );
+}
+
 export interface ImapSearch {
   // imapflow SearchObject is a recursive plain object; we type it loosely.
   [k: string]: unknown;

@@ -45,6 +45,7 @@ import { pushSubscriptionGet, pushSubscriptionSet } from "../jmap/methods/push.j
 import { resolveProvider } from "../auth/providers.js";
 import { openCredentials } from "../auth/credentials.js";
 import type { MethodTable } from "../jmap/router.js";
+import { isTagCountQuery } from "../imap/search.js";
 
 export interface LegacyContext {
   cfg: AppConfig;
@@ -54,7 +55,11 @@ export interface LegacyContext {
   dispatcher: PushDispatcher;
 }
 
-type Handler = (args: Record<string, unknown>, ctx: LegacyContext) => Promise<unknown>;
+type Handler = (
+  args: Record<string, unknown>,
+  ctx: LegacyContext,
+  rawArgs?: Readonly<Record<string, unknown>>,
+) => Promise<unknown>;
 
 function makeMethodTable(): Record<string, Handler> {
   return {
@@ -172,18 +177,22 @@ function makeMethodTable(): Record<string, Handler> {
       c.pool.withConnection(c.account, "interactive", (client) =>
         mailboxSet(a as never, { account: c.account, client, store: c.store }),
       ),
-    "Email/query": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        emailQuery(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
+    "Email/query": async (a, c) => {
+      const background = c.account.kind === "gmail" && isTagCountQuery(a);
+      return c.pool.withConnection(c.account, background ? "background" : "interactive", (client) =>
+        // Use the background connection throughout the count, including
+        // the folder walk. A count must not acquire an interactive or bulk lease.
+        emailQuery(a as never, { account: c.account, client, store: c.store, pool: background ? undefined : c.pool }),
         true,
-      ),
+      );
+    },
     "Email/get": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
         emailGet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
         true,
       ),
     "Email/set": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
+      c.pool.withConnection(c.account, c.account.kind === "gmail" ? "mutation" : "interactive", (client) =>
         emailSet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
       ),
     "Email/changes": async (a, c) =>
@@ -205,16 +214,17 @@ function makeMethodTable(): Record<string, Handler> {
       emailParse(a as never, { account: c.account, store: c.store }),
     "SearchSnippet/get": async (a, c) =>
       searchSnippetGet(a as never, { account: c.account }),
-    "Thread/get": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        threadGet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
-        true,
-      ),
+    "Thread/get": async (a, c, rawArgs) => {
+      const idsRef = rawArgs?.["#ids"];
+      // Bulwark chains this wildcard lookup onto Email/get for the folder's
+      // conversation counters. Opening a conversation sends explicit IDs.
+      const fromMessageList = c.account.kind === "gmail" && idsRef !== null &&
+        typeof idsRef === "object" && "name" in idsRef && idsRef.name === "Email/get" &&
+        "path" in idsRef && idsRef.path === "/list/*/threadId";
+      return threadGet(a as never, { account: c.account, store: c.store, pool: c.pool }, { fromMessageList });
+    },
     "Thread/changes": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
-        threadChanges(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
-        true,
-      ),
+      threadChanges(a as never, { account: c.account, store: c.store, pool: c.pool }),
     "PushSubscription/get": async (a, c) =>
       pushSubscriptionGet(a as never, { account: c.account, store: c.store, dispatcher: c.dispatcher }),
     "PushSubscription/set": async (a, c) =>
@@ -260,6 +270,9 @@ const TABLE = makeMethodTable();
 /** Bind the legacy transports to the authenticated account for one request. */
 export function makeLegacyMethods(ctx: LegacyContext): MethodTable {
   return Object.fromEntries(
-    Object.entries(TABLE).map(([name, handler]) => [name, (args: Record<string, unknown>) => handler(args, ctx)]),
+    Object.entries(TABLE).map(([name, handler]) => [
+      name,
+      (args: Record<string, unknown>, rawArgs?: Readonly<Record<string, unknown>>) => handler(args, ctx, rawArgs),
+    ]),
   );
 }

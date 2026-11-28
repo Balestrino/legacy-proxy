@@ -22,7 +22,10 @@ export interface ResponseEnvelope {
 }
 
 /** Handlers are bound by the server; dispatch does not know their transport. */
-export type MethodTable = Readonly<Record<string, (args: Record<string, unknown>) => Promise<unknown>>>;
+export type MethodTable = Readonly<Record<string, (
+  args: Record<string, unknown>,
+  rawArgs?: Readonly<Record<string, unknown>>,
+) => Promise<unknown>>>;
 
 export interface DispatchContext {
   methods: MethodTable;
@@ -167,7 +170,7 @@ async function runCall(
       // to the negotiated capability set.
       throw unknownMethod(name);
     }
-    const result = await handler(args);
+    const result = await handler(args, rawArgs);
     const ms = Date.now() - t0;
     if (ms >= 250) log.info({ method: name, callId, ms }, "jmap method slow");
 

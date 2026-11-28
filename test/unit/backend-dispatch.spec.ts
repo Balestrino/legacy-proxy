@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { dispatch, SIDE_RESPONSES, type DispatchContext } from "../../src/jmap/router.js";
 import * as mailbox from "../../src/jmap/methods/mailbox.js";
+import * as email from "../../src/jmap/methods/email.js";
 import { JmapError } from "../../src/jmap/errors.js";
 import { makeLegacyMethods, type LegacyContext } from "../../src/backends/legacy.js";
 
@@ -20,7 +21,10 @@ describe("backend-independent dispatch", () => {
       "Email/query": async () => ({ ids: ["gmail-message"] }),
       "Email/get": get,
     }));
-    expect(get).toHaveBeenCalledWith({ ids: ["gmail-message"] });
+    expect(get).toHaveBeenCalledWith(
+      { ids: ["gmail-message"] },
+      { "#ids": { resultOf: "q", name: "Email/query", path: "/ids" } },
+    );
     expect(result.methodResponses[1]).toEqual(["Email/get", { list: ["gmail-message"] }, "g"]);
     expect(result.sessionState).toBe("backend-state");
   });
@@ -70,6 +74,24 @@ describe("backend-independent dispatch", () => {
 });
 
 describe("legacy method binding", () => {
+  it("routes Gmail writes separately from IMAP reads and keeps the generic route", async () => {
+    const client = {};
+    const write = vi.spyOn(email, "emailSet").mockResolvedValue({ updated: {} } as never);
+    try {
+      for (const [kind, lane] of [["gmail", "mutation"], ["lundax", "interactive"]]) {
+        const account = { id: 7, kind };
+        const withConnection = vi.fn(async (_account, _lane, operation) => operation(client));
+        const ctx = { account, store: {}, pool: { withConnection } } as unknown as LegacyContext;
+        const args = { accountId: "7", update: { id: { "keywords/$seen": true } } };
+        const result = await dispatch({ using: [MAIL], methodCalls: [["Email/set", args, "w"]] }, context(makeLegacyMethods(ctx)));
+        expect(withConnection).toHaveBeenCalledWith(account, lane, expect.any(Function));
+        expect(result.methodResponses[0]).toEqual(["Email/set", { updated: {} }, "w"]);
+      }
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it("routes Mailbox/get through the interactive IMAP pool with the bound account", async () => {
     const client = {};
     const account = { id: 7 };

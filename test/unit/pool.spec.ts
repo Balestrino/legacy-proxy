@@ -170,6 +170,42 @@ describe("ImapPool", () => {
     expect(opened).toHaveLength(2);
   });
 
+  it("serializes writes while reusing an idle interactive connection and opens a separate one if reads are busy", async () => {
+    const pool = makePool();
+    const read = await pool.acquire(account);
+    read.release();
+    const first = await pool.acquire(account, "mutation");
+    expect(first.client).toBe(read.client);
+    expect(opened).toHaveLength(1);
+    const concurrentRead = await pool.acquire(account);
+    expect(concurrentRead.client).not.toBe(first.client);
+    let secondStarted = false;
+    const next = pool.acquire(account, "mutation").then((lease) => {
+      secondStarted = true;
+      return lease;
+    });
+    await settle();
+    expect(secondStarted).toBe(false);
+    first.release();
+    const second = await next;
+    first.release();
+    expect(second.client).toBe(read.client);
+    const nextRead = await pool.acquire(account);
+    expect(nextRead.client).not.toBe(second.client);
+    second.release();
+    nextRead.release();
+    concurrentRead.release();
+    await pool.closeAll();
+
+    const busyPool = makePool();
+    const held = await busyPool.acquire(account);
+    const dedicated = await busyPool.acquire(account, "mutation");
+    expect(dedicated.client).not.toBe(held.client);
+    dedicated.release();
+    held.release();
+    await busyPool.closeAll();
+  });
+
   it("returns the connection when the borrower throws", async () => {
     const pool = makePool();
     await expect(

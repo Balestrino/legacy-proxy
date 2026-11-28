@@ -25,13 +25,15 @@ interface PoolEntry {
 const NOOP_FRESHNESS_MS = 30_000;
 const IDLE_RETIRE_MS = 45_000;
 
-// Two connection roles per account:
+// Connection roles per account:
 //   - "interactive": JMAP method calls (the latency-sensitive path).
 //   - "bulk": blob downloads and thread-index scans — operations that can
 //     hold the socket for seconds. Splitting them keeps a 20 MB attachment
 //     download or a first-time account scan from freezing every other
 //     request for the account.
-export type PoolRole = "interactive" | "bulk";
+//   - "background": Gmail tag-count scans, with a single connection.
+//   - "mutation": Gmail Email/set writes, with a single connection.
+export type PoolRole = "interactive" | "bulk" | "background" | "mutation";
 
 // How many sockets each role may open per account. A browser issues several
 // JMAP requests at once (folder list, message list, open message); with a
@@ -42,6 +44,8 @@ export type PoolRole = "interactive" | "bulk";
 const MAX_PER_ROLE: Record<PoolRole, number> = {
   interactive: 3,
   bulk: 2,
+  background: 1,
+  mutation: 1,
 };
 
 /** A borrowed connection. `release` must be called exactly once. */
@@ -53,6 +57,7 @@ export interface Lease {
 export class ImapPool {
   private entries = new Map<string, PoolEntry[]>();
   private opening = new Map<string, number>();
+  private borrowedForMutation = new Set<string>();
   private closing = false;
   // Callers parked waiting for a connection to come free, per pool key.
   private waiters = new Map<string, Array<() => void>>();
@@ -96,6 +101,10 @@ export class ImapPool {
     const key = `${account.id}:${role}`;
     for (;;) {
       if (this.closing) throw new Error("IMAP pool is closing");
+      if (role === "mutation" && this.connectionCount(key) === 0) {
+        const warm = this.borrowForMutation(account.id, key);
+        if (warm) return warm;
+      }
       const entry = await this.takeFree(account, key, role);
       if (entry) return this.leaseFor(key, entry);
       // At the cap with everything busy: park until someone releases, then
@@ -104,6 +113,31 @@ export class ImapPool {
       if (this.canAcquire(key, role)) continue;
       await this.waitForRelease(key);
     }
+  }
+
+  /** Save a Gmail login when a foreground socket is already free and fresh. */
+  private borrowForMutation(accountId: number, mutationKey: string): Lease | undefined {
+    const interactiveKey = `${accountId}:interactive`;
+    const now = Date.now();
+    const entry = this.entries.get(interactiveKey)?.find((candidate) =>
+      !candidate.busy && candidate.client.usable && now - candidate.lastUsed < NOOP_FRESHNESS_MS,
+    );
+    if (!entry) return undefined;
+    entry.busy = true;
+    clearTimeout(entry.idleTimer);
+    this.borrowedForMutation.add(mutationKey);
+    const lease = this.leaseFor(interactiveKey, entry);
+    let released = false;
+    return {
+      client: lease.client,
+      release: () => {
+        if (released) return;
+        released = true;
+        this.borrowedForMutation.delete(mutationKey);
+        lease.release();
+        this.wake(mutationKey);
+      },
+    };
   }
 
   /**
@@ -167,7 +201,7 @@ export class ImapPool {
   }
 
   private connectionCount(key: string): number {
-    return (this.entries.get(key)?.length ?? 0) + (this.opening.get(key) ?? 0);
+    return (this.entries.get(key)?.length ?? 0) + (this.opening.get(key) ?? 0) + Number(this.borrowedForMutation.has(key));
   }
 
   private canAcquire(key: string, role: PoolRole): boolean {

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import type { FastifyInstance, FastifyRequest, FastifyBaseLogger, RawServerDefault, RawRequestDefaultExpression, RawReplyDefaultExpression } from "fastify";
 import type { AppConfig } from "./config.js";
+import { isTagCountQuery } from "../imap/search.js";
 
 export const pilotEnabled = () => process.env.PILOT_MODE === "1";
 
@@ -41,7 +42,7 @@ export function installPilotGuards<L extends FastifyBaseLogger>(app: FastifyInst
   const origins = new Set((process.env.CORS_ORIGINS ?? "").split(",").filter(Boolean));
   // Session checks and long-lived event streams must not compete with a
   // folder refresh or attachment download for the same request slots.
-  const active = { work: 0, session: 0, events: 0 };
+  const active = { work: 0, session: 0, events: 0, tagCounts: 0 };
   type Lane = keyof typeof active;
   const admitted = new WeakMap<FastifyRequest, Lane>();
   const buckets = new Map<string, { at: number; count: number }>();
@@ -91,6 +92,17 @@ export function installPilotGuards<L extends FastifyBaseLogger>(app: FastifyInst
       const args = call[1];
       if ((Array.isArray(args.ids) && args.ids.length > cfg.limits.maxObjectsInGet) ||
           Object.keys(args.create ?? {}).length + Object.keys(args.update ?? {}).length + (args.destroy?.length ?? 0) > cfg.limits.maxObjectsInSet) return reply.code(400).send({ error: "too many objects" });
+    }
+    if (
+      admitted.get(req) === "work" && calls.length > 0 &&
+      calls.every(([method, args]) => method === "Email/query" && isTagCountQuery(args))
+    ) {
+      if (active.tagCounts >= 2) {
+        return reply.header("Retry-After", "2").code(429).send({ error: "too many concurrent tag count requests" });
+      }
+      active.work--;
+      active.tagCounts++;
+      admitted.set(req, "tagCounts");
     }
   });
 }

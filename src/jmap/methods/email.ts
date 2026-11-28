@@ -636,11 +636,19 @@ async function emailQueryAccountWideFull(
   }
 
   const all = await listMailboxes(ctx.client, ctx.account, ctx.store);
-  type MboxRow = { id: number; name: string; uidvalidity: number };
+  type MboxRow = { id: number; name: string; uidvalidity: number; special_use: string | null };
   const rows = ctx.store
-    .prep(`SELECT id, name, uidvalidity FROM mailbox WHERE account_id = ?`)
+    .prep(`SELECT id, name, uidvalidity, special_use FROM mailbox WHERE account_id = ?`)
     .all(ctx.account.id) as MboxRow[];
   const rowById = new Map(rows.map((r) => [r.id, r] as const));
+
+  // Bulwark asks for drafts alongside each message page. Gmail exposes
+  // drafts through its special-use folder and X-GM-RAW, but may omit \Draft.
+  // Use the real special folder, not a label merely named "Drafts".
+  const gmailDraftSearch = ctx.account.kind === "gmail" &&
+    "hasKeyword" in filter && filter.hasKeyword === "$draft" && Object.keys(filter).length === 1;
+  const gmailDraftsId = gmailDraftSearch ? rows.find((r) => r.special_use === "\\Drafts")?.id : undefined;
+  const searchFilter = gmailDraftSearch ? { gmraw: "in:drafts" } : imapFilter;
 
   // Each folder is an independent SELECT + SEARCH (+ maybe FETCH). Walking
   // them one at a time made an account-wide query cost the sum of every
@@ -656,6 +664,7 @@ async function emailQueryAccountWideFull(
   for (const m of all) {
     const idx = decodeMailboxId(m.id).mailboxIdx;
     if (excludedIdxs.has(idx)) continue;
+    if (gmailDraftsId !== undefined && idx !== gmailDraftsId) continue;
     // An empty folder can't contribute matches; skip the SELECT + SEARCH
     // round trips. The count comes from the cached LIST STATUS (<=30s stale,
     // the same window the search cache already tolerates).
@@ -676,7 +685,7 @@ async function emailQueryAccountWideFull(
       );
 
       const cacheKey = searchCacheKey(ctx.account.id, idx, uidvalidity, filter);
-      const uids = await cachedSearch(client, ctx.store, ctx.account.id, cacheKey, imapFilter, wasOpen);
+      const uids = await cachedSearch(client, ctx.store, ctx.account.id, cacheKey, searchFilter, wasOpen);
       if (uids.length === 0) return;
 
       // Cross-folder merge needs receivedAt for every hit. Prefer the
@@ -727,9 +736,10 @@ async function emailQueryAccountWideFull(
 
   const perFolder = await mapWithConcurrency(targets, ACCOUNT_SCAN_CONCURRENCY, async (t) => {
     try {
-      // Unit-test contexts are built without a pool; fall back to the
-      // request's own connection, which reproduces the old serial walk.
-      if (!ctx.pool) return await scanFolder(t.idx, t.row, ctx.client);
+      // Gmail draft markers need only one folder. Use the connection
+      // already held by this request so an account-wide index scan on
+      // the bulk connection cannot also occupy an interactive slot.
+      if (!ctx.pool || gmailDraftsId !== undefined) return await scanFolder(t.idx, t.row, ctx.client);
       return await ctx.pool.withConnection(ctx.account, "bulk", (client) =>
         scanFolder(t.idx, t.row, client),
       );
@@ -994,9 +1004,12 @@ export async function emailSet(
       destroyed: [...destroyed],
     });
     recordMailboxUpdates(ctx.store, ctx.account.id, touchedMailboxes);
-    // Refresh counts for just the folders this mutation touched (one STATUS
-    // each) so the next Mailbox/get doesn't pay a full LIST+STATUS sweep.
-    await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, [...touchedMailboxes]).catch(() => {});
+    // Gmail returns updated counts via LIST-STATUS at the next Mailbox/get.
+    // Its separate STATUS commands for the source and destination can hold
+    // up confirmation of an already completed write.
+    if (ctx.account.kind !== "gmail") {
+      await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, [...touchedMailboxes]).catch(() => {});
+    }
   }
 
   return {
