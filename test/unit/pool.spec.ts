@@ -19,6 +19,12 @@ class FakeClient extends EventEmitter {
     if (this.noopShouldFail) throw new Error("dead");
   }
 
+  /** Stands for any real command: imapflow sends them all through exec(). */
+  execCalls = 0;
+  async exec(): Promise<void> {
+    this.execCalls++;
+  }
+
   async logout(): Promise<void> {
     this.loggedOut = true;
     this.usable = false;
@@ -271,6 +277,44 @@ describe("ImapPool", () => {
     pool.adopt(account, probe as never);
     await settle();
     expect(probe.loggedOut).toBe(true);
+  });
+
+  it("probes a connection that keeps being borrowed without a probe, so silent borrowers cannot starve it", async () => {
+    vi.useFakeTimers();
+    try {
+      const pool = makePool();
+      const first = await pool.acquire(account, "interactive");
+      const client = first.client as unknown as FakeClient;
+      first.release();
+      // Borrowed again and again within the idle windows by callers that send
+      // nothing: without a probe the socket would be silent for a minute.
+      for (let i = 0; i < 9; i++) {
+        vi.advanceTimersByTime(8_000);
+        const lease = await pool.acquire(account, "interactive");
+        expect(lease.client).toBe(first.client);
+        lease.release();
+      }
+      // 72 seconds, a probe whenever ten seconds have passed since the last.
+      expect(client.noopCalls).toBe(4);
+      expect(opened).toHaveLength(1);
+
+      // Borrowed twice in quick succession: no second round trip.
+      const quick = await pool.acquire(account, "interactive");
+      quick.release();
+      expect(client.noopCalls).toBe(4);
+
+      // Borrowers that do send commands keep the connection alive themselves.
+      for (let i = 0; i < 9; i++) {
+        const lease = await pool.acquire(account, "interactive");
+        await (lease.client as unknown as FakeClient).exec();
+        lease.release();
+        vi.advanceTimersByTime(8_000);
+      }
+      expect(client.execCalls).toBe(9);
+      expect(client.noopCalls).toBe(4);       // the same 72 seconds, no probe needed
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("drops a connection whose NOOP fails and dials a replacement", async () => {

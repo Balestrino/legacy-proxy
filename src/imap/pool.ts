@@ -10,6 +10,9 @@ import { log } from "../util/log.js";
 interface PoolEntry {
   client: ImapFlow;
   lastUsed: number;
+  // When the pool last knew of traffic on the socket: the login, a command
+  // (see trackTraffic) or its own NOOP.
+  lastProbe: number;
   // True while a caller holds this connection. imapflow serialises commands
   // per socket, so handing one connection to two concurrent callers would
   // queue them behind each other — exactly what the pool exists to avoid.
@@ -27,6 +30,27 @@ interface PoolEntry {
 // a meaningful idle gap.
 const NOOP_FRESHNESS_MS = 30_000;
 const IDLE_RETIRE_MS = 45_000;
+// Borrowing a connection counts as using it, but a borrower may answer from
+// SQLite and send nothing (cached lists and threads, kept tag counts). A
+// connection borrowed that way every few seconds is never retired and never
+// probed, and imapflow closes it after 60 s of silence ("Socket timeout").
+// So a connection with no known traffic for this long is probed when
+// borrowed: with the 45 s retirement that keeps silence under 60 s.
+const QUIET_PROBE_MS = 10_000;
+
+// Every imapflow command goes through the connection's exec(). Noting the time
+// there spares connections that do real work the extra NOOP; without exec()
+// (another client, a test double) only the pool's own probes count.
+function trackTraffic(entry: PoolEntry): PoolEntry {
+  const client = entry.client as unknown as { exec?: (...args: unknown[]) => unknown };
+  if (typeof client.exec !== "function") return entry;
+  const exec = client.exec.bind(client);
+  client.exec = (...args: unknown[]) => {
+    entry.lastProbe = Date.now();
+    return exec(...args);
+  };
+  return entry;
+}
 
 // Connection roles per account:
 //   - "interactive": JMAP method calls (the latency-sensitive path).
@@ -170,10 +194,12 @@ export class ImapPool {
       entry.busy = true;
       clearTimeout(entry.idleTimer);
       const idleMs = Date.now() - entry.lastUsed;
+      const unprobedMs = Date.now() - entry.lastProbe;
       entry.lastUsed = Date.now();
-      if (idleMs < NOOP_FRESHNESS_MS) return entry;
+      if (idleMs < NOOP_FRESHNESS_MS && unprobedMs < QUIET_PROBE_MS) return entry;
       try {
         await entry.client.noop();
+        entry.lastProbe = Date.now();
         return entry;
       } catch {
         // Dead despite looking usable; drop it and keep looking.
@@ -223,7 +249,7 @@ export class ImapPool {
       }
       if (current.cred_refusals > 0) this.store.noteCredentialSuccess(current.id);
       this.verified.add(account.id);
-      const entry: PoolEntry = { client, lastUsed: Date.now(), busy: true };
+      const entry: PoolEntry = trackTraffic({ client, lastUsed: Date.now(), lastProbe: Date.now(), busy: true });
       this.attach(account, key, entry);
       return entry;
     } finally {
@@ -311,7 +337,7 @@ export class ImapPool {
       client.logout().catch(() => client.close());
       return;
     }
-    this.attach(account, key, { client, lastUsed: Date.now(), busy: false });
+    this.attach(account, key, trackTraffic({ client, lastUsed: Date.now(), lastProbe: Date.now(), busy: false }));
     this.wake(key);
   }
 
