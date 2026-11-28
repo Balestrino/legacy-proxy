@@ -22,7 +22,7 @@ describe("LoginLimiter", () => {
     const limiter = new LoginLimiter({ now: c.now });
     await fail(limiter, "198.51.100.1", "carol", 10);
     const gate = await limiter.begin("198.51.100.1", "carol");
-    expect(gate).toEqual({ ok: false, status: 429, retryAfterSec: 900 });
+    expect(gate).toEqual({ ok: false, status: 429, retryAfterSec: 900, limit: "login-failures-user", max: 10, current: 10 });
     c.advance(15 * 60_000 + 1);
     expect(held(await limiter.begin("198.51.100.1", "carol"))).toBe("open");
   });
@@ -58,7 +58,7 @@ describe("LoginLimiter", () => {
     const limiter = new LoginLimiter({ maxPerUser: 3 });
     const running = await Promise.all([1, 2, 3].map(() => limiter.begin("198.51.100.1", "carol")));
     expect(running.map(held)).toEqual(["open", "open", "open"]);
-    expect(await limiter.begin("198.51.100.1", "carol")).toEqual({ ok: false, status: 429, retryAfterSec: 1 });
+    expect(await limiter.begin("198.51.100.1", "carol")).toEqual({ ok: false, status: 429, retryAfterSec: 1, limit: "login-pending-user", max: 3, current: 3 });
     for (const g of running) if (g.ok) g.finish("accepted");
     expect(held(await limiter.begin("198.51.100.1", "carol"))).toBe("open");
   });

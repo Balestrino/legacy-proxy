@@ -15,6 +15,7 @@
 // clients are counted per /64, the smallest block one subscriber usually gets.
 
 import net from "node:net";
+import type { LimitDetail } from "../util/refusalLog.js";
 
 export interface LoginLimitOptions {
   windowMs?: number;
@@ -32,9 +33,10 @@ export interface LoginLimitOptions {
 /** How a login attempt ended; only "refused" (wrong credentials) counts as a failure. */
 export type LoginOutcome = "accepted" | "refused" | "error";
 
+// A refusal names its limit for the log; the name never reaches the client.
 export type LoginGate =
   | { ok: true; finish(outcome: LoginOutcome): void }
-  | { ok: false; status: 429 | 503; retryAfterSec: number };
+  | ({ ok: false; status: 429 | 503; retryAfterSec: number } & LimitDetail);
 
 const DEFAULTS = {
   windowMs: 15 * 60_000,
@@ -158,7 +160,14 @@ export class LoginLimiter {
 
     const slots = options.known ? this.knownSlots : this.slots;
     if (!(await this.acquire(slots))) {
-      return { ok: false, status: 503, retryAfterSec: Math.max(1, Math.ceil(this.opts.maxWaitMs / 1000)) };
+      return {
+        ok: false,
+        status: 503,
+        retryAfterSec: Math.max(1, Math.ceil(this.opts.maxWaitMs / 1000)),
+        limit: options.known ? "login-slots-known" : "login-slots-first",
+        max: this.opts.maxInFlight,
+        current: slots.inFlight,
+      };
     }
     // The counts may have moved while this request waited for a slot.
     const heldNow = this.hold(addr, user);
@@ -199,7 +208,14 @@ export class LoginLimiter {
    */
   async beginOwn(): Promise<LoginGate> {
     if (!(await this.acquire(this.ownSlots, this.opts.maxOwnInFlight))) {
-      return { ok: false, status: 503, retryAfterSec: Math.max(1, Math.ceil(this.opts.maxWaitMs / 1000)) };
+      return {
+        ok: false,
+        status: 503,
+        retryAfterSec: Math.max(1, Math.ceil(this.opts.maxWaitMs / 1000)),
+        limit: "login-slots-own",
+        max: this.opts.maxOwnInFlight,
+        current: this.ownSlots.inFlight,
+      };
     }
     let finished = false;
     return {
@@ -235,7 +251,14 @@ export class LoginLimiter {
     const now = this.now();
     const held = this.lookupsByAddress.count(addr, now) >= this.opts.maxPerAddress;
     this.lookupsByAddress.add(addr, now);
-    return held ? { ok: false, status: 429, retryAfterSec: this.lookupsByAddress.retryAfterSec(addr, now) } : null;
+    if (!held) return null;
+    return {
+      ok: false,
+      status: 429,
+      retryAfterSec: this.lookupsByAddress.retryAfterSec(addr, now),
+      limit: "login-lookups-address",
+      max: this.opts.maxPerAddress,
+    };
   }
 
   /** Number of tracked keys, for tests and diagnostics. */
@@ -252,13 +275,20 @@ export class LoginLimiter {
     if (addrFailures >= this.opts.maxPerAddress) {
       retryAfterSec = Math.max(retryAfterSec, this.byAddress.retryAfterSec(addr, now));
     }
-    if (retryAfterSec > 0) return { ok: false, status: 429, retryAfterSec };
+    // When both budgets are used up the log names the address's, the wider hold.
+    if (retryAfterSec > 0) {
+      return addrFailures >= this.opts.maxPerAddress
+        ? { ok: false, status: 429, retryAfterSec, limit: "login-failures-address", max: this.opts.maxPerAddress, current: addrFailures }
+        : { ok: false, status: 429, retryAfterSec, limit: "login-failures-user", max: this.opts.maxPerUser, current: userFailures };
+    }
     // Not over the budget yet, but the attempts already running would take it there.
-    if (
-      userFailures + (this.pending.get(user) ?? 0) >= this.opts.maxPerUser ||
-      addrFailures + (this.pending.get(addr) ?? 0) >= this.opts.maxPerAddress
-    ) {
-      return { ok: false, status: 429, retryAfterSec: 1 };
+    const userPending = userFailures + (this.pending.get(user) ?? 0);
+    const addrPending = addrFailures + (this.pending.get(addr) ?? 0);
+    if (addrPending >= this.opts.maxPerAddress) {
+      return { ok: false, status: 429, retryAfterSec: 1, limit: "login-pending-address", max: this.opts.maxPerAddress, current: addrPending };
+    }
+    if (userPending >= this.opts.maxPerUser) {
+      return { ok: false, status: 429, retryAfterSec: 1, limit: "login-pending-user", max: this.opts.maxPerUser, current: userPending };
     }
     return null;
   }

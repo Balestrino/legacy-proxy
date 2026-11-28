@@ -7,6 +7,7 @@ import compress from "@fastify/compress";
 import { loadConfig, type AppConfig, type ProviderConfig } from "./util/config.js";
 import { log } from "./util/log.js";
 import { pilotEnabled, pilotAllowsImap, installPilotGuards } from "./util/pilot.js";
+import { logLimitRefusal, type LimitDetail } from "./util/refusalLog.js";
 import { corsOptions, fromBrowser } from "./util/cors.js";
 import { Store } from "./state/store.js";
 import { ImapPool } from "./imap/pool.js";
@@ -147,8 +148,10 @@ if (gmailConfig && gmailStore) {
 
 function sendLimited(
   reply: import("fastify").FastifyReply,
-  gate: { status: 429 | 503; retryAfterSec: number; error?: string },
+  gate: { status: 429 | 503; retryAfterSec: number; error?: string } & LimitDetail,
 ) {
+  const { limit, max, current, accountId, status, retryAfterSec } = gate;
+  logLimitRefusal(reply.request, { limit, max, current, accountId, status, retryAfterSec });
   reply.header("Retry-After", String(gate.retryAfterSec));
   return reply
     .code(gate.status)
@@ -355,6 +358,9 @@ async function unsealed(slug: string, vault: Buffer | null | undefined): Promise
 // holds the same sessions.
 
 const TRY_AGAIN = "try again later";
+/** The 503 a session or sign-in gets while a check it has to wait for is open. */
+const heldForCheck = (retryAfterSec: number) =>
+  ({ ok: false, status: 503, retryAfterSec, error: TRY_AGAIN, limit: "stored-password-check" }) as const;
 
 /**
  * Null when a session made with credentials tagged `tag` may be served, or a
@@ -367,7 +373,7 @@ async function holdForCheck(account: AccountRow, tag: string | undefined): Promi
   const retryAfterSec = await checks.waitForAnswer(account.id);
   const now = store.getAccountById(account.id);
   if (!now?.cred_check_tag || now.cred_check_tag === tag) return null;
-  return { ok: false, status: 503, retryAfterSec: retryAfterSec ?? 1, error: TRY_AGAIN };
+  return heldForCheck(retryAfterSec ?? 1);
 }
 
 /** Run the attempts of the row's open check, if they don't run yet (after a restart). */
@@ -454,7 +460,7 @@ interface SignIn {
   tag: string;
 }
 
-type SignInOutcome = { ok: true; account: AccountRow } | { ok: false; status: 503; retryAfterSec: number; error: string };
+type SignInOutcome = { ok: true; account: AccountRow } | ({ ok: false; status: 503; retryAfterSec: number; error: string } & LimitDetail);
 
 /**
  * Record what a successful sign-in proved; returns the row its session
@@ -493,15 +499,15 @@ async function recordSignIn(s: SignIn, again = false): Promise<SignInOutcome> {
       // waits for it like the account's other sessions.
       resumeCheck(existing);
       const retryAfterSec = await checks.waitForAnswer(existing.id);
-      if (retryAfterSec !== null || again) return { ok: false, status: 503, retryAfterSec: retryAfterSec ?? 1, error: TRY_AGAIN };
+      if (retryAfterSec !== null || again) return heldForCheck(retryAfterSec ?? 1);
     }
-    return again ? { ok: false, status: 503, retryAfterSec: 1, error: TRY_AGAIN } : recordSignIn(s, true);
+    return again ? heldForCheck(1) : recordSignIn(s, true);
   }
   // Confirmed valid next to the stored one not long ago: no check again.
   if (bothValid(existing.id, s.tag)) return { ok: true, account: existing };
   const since = Date.now();
   const opened = store.openCredentialCheck(existing.id, { vault, tag: s.tag, since });
-  if (!opened) return again ? { ok: false, status: 503, retryAfterSec: 1, error: TRY_AGAIN } : recordSignIn(s, true);
+  if (!opened) return again ? heldForCheck(1) : recordSignIn(s, true);
   checks.open(opened.id, { openedAt: since });
   // Streams of the sessions the check holds end; they can open again once it has its answer.
   hub.closeWhere(opened.id, (session) => session.tag !== s.tag);
@@ -585,6 +591,7 @@ app.post("/jmap", async (req, reply) => {
   // as Stalwart gives, which JMAP clients already back off and retry on.
   const running = jmapRequestsInFlight.get(account.id) ?? 0;
   if (running >= cfg.limits.maxConcurrentRequests) {
+    logLimitRefusal(req, { limit: "account-concurrency", status: 400, max: cfg.limits.maxConcurrentRequests, current: running, accountId: account.id });
     return reply.code(400).send({
       type: "urn:ietf:params:jmap:error:limit",
       status: 400,
@@ -914,7 +921,7 @@ type AccountRow = import("./state/store.js").AccountRow;
 type AuthOutcome =
   | { ok: true; account: AccountRow; session: StreamSession }
   | { ok: false; status: 401 }
-  | { ok: false; status: 429 | 503; retryAfterSec: number; error?: string };
+  | ({ ok: false; status: 429 | 503; retryAfterSec: number; error?: string } & LimitDetail);
 const UNAUTHORIZED: AuthOutcome = { ok: false, status: 401 };
 
 /** The caller's account and session, or null after answering 401, 429 or 503. */
@@ -998,7 +1005,16 @@ async function authn(req: {
       if (known) {
         const inFlight = revalidations.get(known.accountId) ?? 0;
         if (inFlight >= MAX_REVALIDATIONS_PER_ACCOUNT) {
-          return { ok: false, status: 503, retryAfterSec: 1, error: "too many logins in progress" };
+          return {
+            ok: false,
+            status: 503,
+            retryAfterSec: 1,
+            error: "too many logins in progress",
+            limit: "revalidations-account",
+            max: MAX_REVALIDATIONS_PER_ACCOUNT,
+            current: inFlight,
+            accountId: known.accountId,
+          };
         }
         revalidations.set(known.accountId, inFlight + 1);
       }
@@ -1048,7 +1064,9 @@ async function basicLogin(
     log.warn({ ...imapErrorDetails(e), provider: providerName, username }, "basic-auth IMAP probe failed");
     // An outage or the provider's connection limit is not a wrong password:
     // answer 503 so the client keeps its session and tries again.
-    if (!refused) return { ok: false, status: 503, retryAfterSec: 5, error: "mail provider temporarily unavailable" };
+    if (!refused) {
+      return { ok: false, status: 503, retryAfterSec: 5, error: "mail provider temporarily unavailable", limit: "mail-provider-unavailable" };
+    }
     return UNAUTHORIZED;
   }
   gate.finish("accepted");

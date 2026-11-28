@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { FastifyInstance, FastifyRequest, FastifyBaseLogger, RawServerDefault, RawRequestDefaultExpression, RawReplyDefaultExpression } from "fastify";
 import type { AppConfig } from "./config.js";
 import { isTagCountQuery } from "../imap/search.js";
+import { logLimitRefusal } from "./refusalLog.js";
 
 export const pilotEnabled = () => process.env.PILOT_MODE === "1";
 
@@ -40,19 +41,26 @@ export function installPilotGuards<L extends FastifyBaseLogger>(app: FastifyInst
     for (const [key, value] of buckets) if (now - value.at >= 60_000) buckets.delete(key);
     // The peer is a shared local proxy. Bound both the entire service and
     // each credential without trusting client-controlled forwarded headers.
-    const lane: Lane = pathname === "/jmap/session" || pathname === "/.well-known/jmap" ? "session" : pathname === "/jmap/eventsource" ? "events" : "work";
+    const lane = pathname === "/jmap/session" || pathname === "/.well-known/jmap" ? "session" : pathname === "/jmap/eventsource" ? "events" : "work";
     const key = crypto.createHash("sha256").update(req.headers.authorization ?? "anonymous").digest("hex");
     // A normal Bulwark sync can exceed 180 requests in a minute. Keep the
     // concurrency and authentication caps, but allow that legitimate burst.
     const perCredential = lane === "work" ? 600 : 60;
     const globalLimit = lane === "work" ? 1200 : 120;
-    for (const [bucketKey, limit] of [[`${lane}:global`, globalLimit], [`${lane}:${key}`, perCredential]] as const) {
+    for (const [bucketKey, limit, name] of [[`${lane}:global`, globalLimit, "rate-service"], [`${lane}:${key}`, perCredential, "rate-credential"]] as const) {
       const bucket = buckets.get(bucketKey) ?? { at: now, count: 0 };
-      if (++bucket.count > limit) return reply.header("Retry-After", String(Math.max(1, Math.ceil((bucket.at + 60_000 - now) / 1000)))).code(429).send({ error: "rate limited" });
+      if (++bucket.count > limit) {
+        const retryAfterSec = Math.max(1, Math.ceil((bucket.at + 60_000 - now) / 1000));
+        logLimitRefusal(req, { limit: name, status: 429, retryAfterSec, lane, max: limit, current: bucket.count });
+        return reply.header("Retry-After", String(retryAfterSec)).code(429).send({ error: "rate limited" });
+      }
       buckets.set(bucketKey, bucket);
     }
     const maxActive = lane === "events" ? 4 : cfg.limits.maxConcurrentRequests;
-    if (active[lane] >= maxActive) return reply.header("Retry-After", "2").code(429).send({ error: "too many concurrent requests" });
+    if (active[lane] >= maxActive) {
+      logLimitRefusal(req, { limit: `concurrency-${lane}`, status: 429, retryAfterSec: 2, lane, max: maxActive, current: active[lane], active: { ...active } });
+      return reply.header("Retry-After", "2").code(429).send({ error: "too many concurrent requests" });
+    }
     active[lane]++;
     admitted.set(req, lane);
     // Also releases slots for aborted responses and long-lived SSE streams.
@@ -74,6 +82,7 @@ export function installPilotGuards<L extends FastifyBaseLogger>(app: FastifyInst
       calls.every(([method, args]) => method === "Email/query" && isTagCountQuery(args))
     ) {
       if (active.tagCounts >= 2) {
+        logLimitRefusal(req, { limit: "concurrency-tag-counts", status: 429, retryAfterSec: 2, lane: "tagCounts", max: 2, current: active.tagCounts, active: { ...active } });
         return reply.header("Retry-After", "2").code(429).send({ error: "too many concurrent tag count requests" });
       }
       active.work--;
