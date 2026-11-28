@@ -264,6 +264,21 @@ function isOpen(client: ImapFlow, path: string): boolean {
   return typeof client.mailbox === "object" && client.mailbox !== null && client.mailbox.path === path;
 }
 
+/**
+ * Before a write to messages of the selected folder: bring the connection up
+ * to date when one of them is newer than the folder was when the connection
+ * selected it. Such a message is not visible to the connection yet (see
+ * emailGet), and a STORE or MOVE for a UID it cannot see changes nothing while
+ * the server still answers OK: Email/set would report the message read, moved
+ * or deleted when it was not. Opening a message right after it arrives marks
+ * it read, which is exactly that case. Costs nothing for older messages.
+ */
+export async function seeArrivalsBeforeWrite(client: Pick<ImapFlow, "mailbox" | "noop">, uids: number[]): Promise<void> {
+  const mailbox = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
+  const nextAtSelect = Number((mailbox as { uidNext?: number } | null)?.uidNext ?? 0);
+  if (nextAtSelect > 0 && uids.some((uid) => uid >= nextAtSelect)) await client.noop();
+}
+
 // The open folder's HIGHESTMODSEQ as imapflow last heard it, 0 without CONDSTORE.
 function openModseq(client: ImapFlow): number {
   const status = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
@@ -1068,6 +1083,7 @@ export async function emailGet(
       continue;
     }
     const uids = group.entries.map((e) => e.uid);
+    const wasOpen = isOpen(ctx.client, mboxRow.name);
     const fetched = await withMailbox(ctx.client, mboxRow.name, async () => {
       // Use the live uidvalidity from the SELECTed mailbox so the response
       // ids round-trip with what Email/query returned. The cached value in
@@ -1089,7 +1105,20 @@ export async function emailGet(
         subscribed: 0,
         last_seen: 0,
       } as never;
-      return fetchEmailsBatch(ctx.client, ctx.account, mailboxArg, uids, bodyOpts, ctx.store);
+      const found = await fetchEmailsBatch(ctx.client, ctx.account, mailboxArg, uids, bodyOpts, ctx.store);
+      // A connection that already had the folder selected does not see a
+      // message that arrived since: the first FETCH for it comes back empty
+      // and only brings the news that the folder grew; the next one finds it
+      // (measured on Gmail). Without a second try a message opened right
+      // after it arrived was answered notFound once. A folder selected just
+      // now is current, so what is missing there is really gone.
+      const missing = wasOpen ? uids.filter((uid) => !found.has(uid)) : [];
+      if (missing.length > 0) {
+        await ctx.client.noop();
+        const again = await fetchEmailsBatch(ctx.client, ctx.account, mailboxArg, missing, bodyOpts, ctx.store);
+        for (const [uid, email] of again) found.set(uid, email);
+      }
+      return found;
     });
     for (const e of group.entries) {
       const meta = fetched.get(e.uid);
@@ -1471,6 +1500,7 @@ async function applyEmailUpdatesBatched(
     const uids = ops.map((o) => o.uid);
     try {
       await withMailbox(ctx.client, srcMbox.name, async () => {
+        await seeArrivalsBeforeWrite(ctx.client, uids);
         // Flag changes precede the move: after MOVE the source UIDs are gone.
         if (resolved.keywordSet !== null) {
           const flags = Object.keys(resolved.keywordSet).map(keywordToFlag);
@@ -1547,6 +1577,7 @@ async function applyEmailDestroysBatched(
     const uids = g.entries.map((e) => e.uid);
     try {
       await withMailbox(ctx.client, g.mbox.name, async () => {
+        await seeArrivalsBeforeWrite(ctx.client, uids);
         await ctx.client.messageDelete(uids, { uid: true });
       });
       ctx.store.deleteEmailCacheUids(ctx.account.id, g.mbox.id, uids);
