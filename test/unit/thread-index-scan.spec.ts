@@ -77,6 +77,41 @@ describe("thread index scan", () => {
     expect(log.selects.sort()).toEqual(["INBOX", "[Gmail]/All Mail"]);
   });
 
+  it("does not reopen a folder whose STATUS count differs from its SELECT count but has not moved", async () => {
+    // Gmail, lastingly: STATUS says 12 messages, SELECT says 9 exist.
+    const folders: Record<string, Status> = {
+      INBOX: { messages: 3, uidNext: 10, uidValidity: 1n },
+      "[Gmail]/All Mail": { messages: 12, uidNext: 50, uidValidity: 1n },
+    };
+    const { client, log } = fakeServer(folders);
+    const lock = client.getMailboxLock.bind(client);
+    client.getMailboxLock = (async (p: string) => {
+      const held = await lock(p);
+      if (p === "[Gmail]/All Mail") (client.mailbox as { exists: number }).exists = 9;
+      return held;
+    }) as typeof client.getMailboxLock;
+    const account = store.upsertAccount({ slug: "skew", kind: "gmail", host: "h", username: "u", vault: Buffer.from("v") });
+    const ctx = { account, client, store };
+
+    await buildThreadIndex(ctx);
+    expect(log.selects.sort()).toEqual(["INBOX", "[Gmail]/All Mail"]);
+    for (let i = 0; i < 2; i++) {
+      log.selects = [];
+      store.bumpState(account.id, "email");
+      await buildThreadIndex(ctx);
+      expect(log.selects).toEqual([]);
+    }
+    // Mail arrives: opened again, once.
+    folders["[Gmail]/All Mail"] = { messages: 13, uidNext: 51, uidValidity: 1n };
+    store.bumpState(account.id, "email");
+    await buildThreadIndex(ctx);
+    expect(log.selects).toEqual(["[Gmail]/All Mail"]);
+    log.selects = [];
+    store.bumpState(account.id, "email");
+    await buildThreadIndex(ctx);
+    expect(log.selects).toEqual([]);
+  });
+
   it("shares one build between requests that arrive together", async () => {
     const { client, log } = fakeServer({ INBOX: { messages: 1, uidNext: 2, uidValidity: 1n } });
     const account = store.upsertAccount({ slug: "b", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });

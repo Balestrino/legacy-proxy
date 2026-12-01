@@ -84,11 +84,32 @@ describe("legacy method binding", () => {
         const ctx = { account, store: {}, pool: { withConnection } } as unknown as LegacyContext;
         const args = { accountId: "7", update: { id: { "keywords/$seen": true } } };
         const result = await dispatch({ using: [MAIL], methodCalls: [["Email/set", args, "w"]] }, context(makeLegacyMethods(ctx)));
-        expect(withConnection).toHaveBeenCalledWith(account, lane, expect.any(Function));
+        // Never replayed (false); the update names no email of ours, so no folder to prefer.
+        expect(withConnection).toHaveBeenCalledWith(account, lane, expect.any(Function), false, []);
         expect(result.methodResponses[0]).toEqual(["Email/set", { updated: {} }, "w"]);
       }
     } finally {
       write.mockRestore();
+    }
+  });
+
+  it("answers an Email/get for no ids without borrowing a connection", async () => {
+    const account = { id: 7, kind: "lundax" };
+    const store = {};
+    const get = vi.spyOn(email, "emailGet").mockResolvedValue({ accountId: "7", state: "e1", list: [], notFound: [] });
+    const withConnection = vi.fn(async (_account, _lane, operation) => operation({}));
+    const ctx = { account, store, pool: { withConnection } } as unknown as LegacyContext;
+    try {
+      const args = { accountId: "7", ids: [], properties: ["id"] };
+      const result = await dispatch({ using: [MAIL], methodCalls: [["Email/get", args, "p"]] }, context(makeLegacyMethods(ctx)));
+      expect(withConnection).not.toHaveBeenCalled();
+      expect(get).toHaveBeenCalledWith(args, { account, client: undefined, store });
+      expect(result.methodResponses[0]).toEqual(["Email/get", { accountId: "7", state: "e1", list: [], notFound: [] }, "p"]);
+      // With ids it still goes through the pool.
+      await dispatch({ using: [MAIL], methodCalls: [["Email/get", { accountId: "7", ids: ["x"] }, "g"]] }, context(makeLegacyMethods(ctx)));
+      expect(withConnection).toHaveBeenCalledWith(account, "interactive", expect.any(Function), true, []);
+    } finally {
+      get.mockRestore();
     }
   });
 

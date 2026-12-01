@@ -305,6 +305,16 @@ const ADDED_COLUMNS: { table: string; column: string; definition: string }[] = [
   { table: "account", column: "cred_check_since", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "account", column: "cred_check_attempts", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "account", column: "cred_check_last", definition: "INTEGER NOT NULL DEFAULT 0" },
+  // Gmail's own id of the message (X-GM-MSGID), the same in every folder the
+  // message is filed under. NULL: not asked yet; '': asked, the server had none.
+  { table: "email_cache", column: "gm_msgid", definition: "TEXT" },
+];
+
+// Indexes on added columns: created after the columns exist.
+const ADDED_INDEXES = [
+  // The rows whose Gmail id has still to be asked, newest first per folder.
+  `CREATE INDEX IF NOT EXISTS email_cache_no_gm_msgid_idx
+     ON email_cache(account_id, mailbox_id, uid) WHERE gm_msgid IS NULL`,
 ];
 
 /**
@@ -411,6 +421,7 @@ export class Store {
           this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
         }
       }
+      for (const index of ADDED_INDEXES) this.db.exec(index);
       if (vaultKey) this.prepareSealedValues(vaultKey, file);
     } catch (e) {
       this.db.close();
@@ -1035,8 +1046,8 @@ export class Store {
     const stmt = this.prep(
       `INSERT INTO email_cache(
          account_id, mailbox_id, uidvalidity, uid, thread_id, internaldate,
-         size, envelope, bodystructure, headers_raw, headers_full, preview, created_at
-       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+         size, envelope, bodystructure, headers_raw, headers_full, preview, created_at, gm_msgid
+       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(account_id, mailbox_id, uid) DO UPDATE SET
          uidvalidity   = excluded.uidvalidity,
          thread_id     = COALESCE(excluded.thread_id, thread_id),
@@ -1047,7 +1058,8 @@ export class Store {
          headers_raw   = CASE WHEN excluded.headers_full >= headers_full AND excluded.headers_raw IS NOT NULL
                               THEN excluded.headers_raw ELSE headers_raw END,
          headers_full  = MAX(excluded.headers_full, headers_full),
-         preview       = COALESCE(excluded.preview, preview)`,
+         preview       = COALESCE(excluded.preview, preview),
+         gm_msgid      = COALESCE(excluded.gm_msgid, gm_msgid)`,
     );
     const now = Date.now();
     const txn = this.db.transaction((items: EmailCacheUpsert[]) => {
@@ -1056,11 +1068,32 @@ export class Store {
           r.accountId, r.mailboxId, r.uidvalidity, r.uid,
           r.threadId ?? null, r.internaldate ?? 0, r.size ?? null,
           r.envelope ?? null, r.bodystructure ?? null, r.headersRaw ?? null,
-          r.headersFull ? 1 : 0, r.preview ?? null, now,
+          r.headersFull ? 1 : 0, r.preview ?? null, now, r.gmMsgid ?? null,
         );
       }
     });
     txn(rows);
+  }
+
+  /** UIDs of a folder whose Gmail message id has not been asked yet, newest first. */
+  uidsWithoutGmailId(accountId: number, mailboxId: number, limit: number): number[] {
+    const rows = this.prep(
+      `SELECT uid FROM email_cache
+       WHERE account_id = ? AND mailbox_id = ? AND gm_msgid IS NULL
+       ORDER BY uid DESC LIMIT ?`,
+    ).all(accountId, mailboxId, limit) as { uid: number }[];
+    return rows.map((r) => r.uid);
+  }
+
+  /** Record the Gmail message ids of a folder's rows ('' for a row the server did not answer for). */
+  setGmailMessageIds(accountId: number, mailboxId: number, rows: { uid: number; gmMsgid: string }[]): void {
+    if (rows.length === 0) return;
+    const stmt = this.prep(
+      `UPDATE email_cache SET gm_msgid = ? WHERE account_id = ? AND mailbox_id = ? AND uid = ? AND gm_msgid IS NULL`,
+    );
+    this.db.transaction((items: typeof rows) => {
+      for (const r of items) stmt.run(r.gmMsgid, accountId, mailboxId, r.uid);
+    })(rows);
   }
 
   setEmailCachePreview(accountId: number, mailboxId: number, uid: number, preview: string): void {
@@ -1210,6 +1243,7 @@ export interface EmailCacheRow {
   headers_full: number;
   preview: string | null;
   created_at: number;
+  gm_msgid: string | null;
 }
 
 export interface EmailCacheUpsert {
@@ -1225,6 +1259,7 @@ export interface EmailCacheUpsert {
   headersRaw?: Buffer | null;
   headersFull?: boolean;
   preview?: string | null;
+  gmMsgid?: string | null;
 }
 
 export interface ThreadIndexRow {

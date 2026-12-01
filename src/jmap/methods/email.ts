@@ -3,7 +3,7 @@ import type { AccountRow, Store, EmailCacheUpsert } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { decodeEmailId, decodeMailboxId, encodeBlobId, encodeEmailId, encodeMailboxId } from "../../mapping/ids.js";
 import { encodeEmailState } from "../../state/states.js";
-import { dateMs, fetchEmailsBatch, isoDate, type JmapEmail } from "../../imap/fetcher.js";
+import { dateMs, emailFromRowOfCopy, fetchEmailsBatch, isoDate, wantsBodyValues, type BodyFetchOpts, type JmapEmail } from "../../imap/fetcher.js";
 import { withMailbox } from "../../imap/client.js";
 import { fetchByUid } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
@@ -870,8 +870,7 @@ async function emailQueryAccountWideFull(
   // Bulwark asks for drafts alongside each message page. Gmail exposes
   // drafts through its special-use folder and X-GM-RAW, but may omit \Draft.
   // Use the real special folder, not a label merely named "Drafts".
-  const gmailDraftSearch = ctx.account.kind === "gmail" &&
-    "hasKeyword" in filter && filter.hasKeyword === "$draft" && Object.keys(filter).length === 1;
+  const gmailDraftSearch = ctx.account.kind === "gmail" && isGmailDraftSearch(filter);
   const gmailDraftsId = gmailDraftSearch ? rows.find((r) => r.special_use === "\\Drafts")?.id : undefined;
   const searchFilter = gmailDraftSearch ? { gmraw: "in:drafts" } : imapFilter;
 
@@ -1017,6 +1016,109 @@ async function emailQueryAccountWideFull(
   };
 }
 
+/**
+ * Names of the folders that hold the given emails, the folder with most of
+ * them first: what a call tells the pool so that it gets a connection with
+ * one of them already selected (see ImapPool.byPreference).
+ */
+export function foldersOfEmailIds(ids: unknown, account: AccountRow, store: Store): string[] {
+  if (!Array.isArray(ids) || ids.length === 0) return [];
+  const count = new Map<number, number>();
+  for (const id of ids.slice(0, 1000)) {
+    if (typeof id !== "string") continue;
+    try {
+      const { accountIdx, mailboxIdx } = decodeEmailId(id);
+      if (accountIdx === account.id) count.set(mailboxIdx, (count.get(mailboxIdx) ?? 0) + 1);
+    } catch {
+      // not an id of ours: the method answers notFound
+    }
+  }
+  if (count.size === 0) return [];
+  const rows = store.prep(`SELECT id, name FROM mailbox WHERE account_id = ?`).all(account.id) as { id: number; name: string }[];
+  const name = new Map(rows.map((r) => [r.id, r.name] as const));
+  return [...count.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([idx]) => name.get(idx))
+    .filter((n): n is string => n !== undefined);
+}
+
+/** The folder an Email/query reads when it reads only one, for the same purpose. */
+export function folderOfEmailQuery(args: { filter?: unknown } | undefined, account: AccountRow, store: Store): string[] {
+  const filter = (args?.filter ?? {}) as Filter;
+  if (!filter || typeof filter !== "object") return [];
+  const inMailbox = findInMailbox(filter);
+  let row: { name: string } | undefined;
+  if (inMailbox) {
+    try {
+      const m = decodeMailboxId(inMailbox);
+      row = store.prep(`SELECT name FROM mailbox WHERE id = ? AND account_id = ?`).get(m.mailboxIdx, account.id) as typeof row;
+    } catch {
+      return [];
+    }
+  } else if (account.kind === "gmail" && isGmailDraftSearch(filter)) {
+    row = store.prep(`SELECT name FROM mailbox WHERE account_id = ? AND special_use = ?`).get(account.id, "\\Drafts") as typeof row;
+  }
+  return row ? [row.name] : [];
+}
+
+// Bulwark asks for the drafts alongside each message page; on Gmail that
+// lookup reads the special Drafts folder only (see emailQueryAccountWideFull).
+function isGmailDraftSearch(filter: Filter): boolean {
+  return "hasKeyword" in filter && filter.hasKeyword === "$draft" && Object.keys(filter).length === 1;
+}
+
+interface GetGroup {
+  mailboxIdx: number;
+  /** The folder's row, undefined when the id names a folder the account does not have. */
+  row: { id: number; name: string; uidvalidity: number; highest_modseq: number } | undefined;
+  entries: { id: string; uid: number; uidvalidity: number }[];
+}
+
+/**
+ * Gmail files one message under several labels, and over IMAP every label is a
+ * folder: opening a conversation asks for the same message once per folder
+ * (Inbox, All Mail, Important ...), each with a SELECT and a FETCH. On the
+ * pilot account that was six round trips of 0.15 to 1.5 s each for a message
+ * the list had just shown.
+ *
+ * The copies are one message: same X-GM-MSGID (kept in the cache, see
+ * imap/gmailIds.ts), so the same envelope, structure and headers, and the same
+ * flags. That flags belong to the message and not to the label was checked
+ * read-only on the pilot account: 9,096 messages seen in two or three folders,
+ * identical flags in every copy (dev/gmail_flags_across_labels.mjs,
+ * 2026-12-01). So one copy is asked of the server and the others are built
+ * from its cached row with its keywords.
+ *
+ * Returns, for each id that will not be asked of the server, the id of the
+ * copy that answers for it. `groups` is in the order the folders will be read,
+ * so that copy is in the folder read first. Not for a request with body
+ * values, and never between two rows of one folder.
+ *
+ * A copy removed from its folder by another client stays "found" here until
+ * the folder's next scan drops its cached row (within a minute while the
+ * webmail is open); the conversation index has the same delay.
+ */
+function sharedGmailCopies(groups: GetGroup[], ctx: MailCtx, bodyOpts: BodyFetchOpts): Map<string, string> {
+  const lent = new Map<string, string>();
+  if (ctx.account.kind !== "gmail" || groups.length < 2 || wantsBodyValues(bodyOpts)) return lent;
+  const asked = new Map<string, { id: string; mailboxIdx: number }>();
+  for (const g of groups) {
+    if (!g.row) continue;
+    for (const uidvalidity of new Set(g.entries.map((e) => e.uidvalidity))) {
+      const entries = g.entries.filter((e) => e.uidvalidity === uidvalidity);
+      const rows = ctx.store.getEmailCacheRows(ctx.account.id, g.mailboxIdx, uidvalidity, entries.map((e) => e.uid));
+      for (const e of entries) {
+        const gmMsgid = rows.get(e.uid)?.gm_msgid;
+        if (!gmMsgid) continue;
+        const first = asked.get(gmMsgid);
+        if (!first) asked.set(gmMsgid, { id: e.id, mailboxIdx: g.mailboxIdx });
+        else if (first.mailboxIdx !== g.mailboxIdx) lent.set(e.id, first.id);
+      }
+    }
+  }
+  return lent;
+}
+
 export async function emailGet(
   args: {
     accountId: string;
@@ -1054,8 +1156,7 @@ export async function emailGet(
   // Group ids by mailbox so we can do one SELECT + one batched FETCH per
   // mailbox, instead of one per id. UI flows (open thread, open folder)
   // typically request many ids in the same mailbox.
-  type Group = { mailboxIdx: number; entries: { id: string; uid: number }[] };
-  const groups = new Map<number, Group>();
+  const groups = new Map<number, GetGroup>();
   for (const id of args.ids) {
     let parts;
     try {
@@ -1066,46 +1167,47 @@ export async function emailGet(
     }
     let g = groups.get(parts.mailboxIdx);
     if (!g) {
-      g = { mailboxIdx: parts.mailboxIdx, entries: [] };
+      const row = ctx.store
+        .prep(`SELECT * FROM mailbox WHERE id = ? AND account_id = ?`)
+        .get(parts.mailboxIdx, ctx.account.id) as GetGroup["row"];
+      g = { mailboxIdx: parts.mailboxIdx, row, entries: [] };
       groups.set(parts.mailboxIdx, g);
     }
-    g.entries.push({ id, uid: parts.uid });
+    g.entries.push({ id, uid: parts.uid, uidvalidity: parts.uidvalidity });
   }
 
-  for (const group of groups.values()) {
-    const mboxRow = ctx.store
-      .prep(`SELECT * FROM mailbox WHERE id = ? AND account_id = ?`)
-      .get(group.mailboxIdx, ctx.account.id) as
-      | { id: number; name: string; uidvalidity: number; highest_modseq: number }
-      | undefined;
-    if (!mboxRow) {
-      for (const e of group.entries) notFound.push(e.id);
-      continue;
-    }
-    const uids = group.entries.map((e) => e.uid);
-    const wasOpen = isOpen(ctx.client, mboxRow.name);
-    const fetched = await withMailbox(ctx.client, mboxRow.name, async () => {
+  const mailboxArg = (g: GetGroup, uidvalidity: number) => ({
+    ...g.row!,
+    uidvalidity,
+    account_id: ctx.account.id,
+    parent_id: null,
+    delim: "/",
+    role: null,
+    special_use: null,
+    total: 0,
+    unread: 0,
+    subscribed: 0,
+    last_seen: 0,
+  }) as never;
+
+  const byId = new Map<string, JmapEmail>();
+  // One SELECT (none when the folder is already open) and the FETCHes for the
+  // given entries of a folder.
+  const fetchLive = async (g: GetGroup, entries: GetGroup["entries"]): Promise<void> => {
+    if (!g.row || entries.length === 0) return;
+    const name = g.row.name;
+    const uids = entries.map((e) => e.uid);
+    const wasOpen = isOpen(ctx.client, name);
+    const fetched = await withMailbox(ctx.client, name, async () => {
       // Use the live uidvalidity from the SELECTed mailbox so the response
       // ids round-trip with what Email/query returned. The cached value in
       // the mailbox row starts at 0 and is never refreshed by listMailboxes.
       const status = ctx.client.mailbox && typeof ctx.client.mailbox === "object" ? ctx.client.mailbox : null;
       const liveUv = Number(
-        (status as { uidValidity?: number | bigint } | null)?.uidValidity ?? mboxRow.uidvalidity,
+        (status as { uidValidity?: number | bigint } | null)?.uidValidity ?? g.row!.uidvalidity,
       );
-      const mailboxArg = {
-        ...mboxRow,
-        uidvalidity: liveUv,
-        account_id: ctx.account.id,
-        parent_id: null,
-        delim: "/",
-        role: null,
-        special_use: null,
-        total: 0,
-        unread: 0,
-        subscribed: 0,
-        last_seen: 0,
-      } as never;
-      const found = await fetchEmailsBatch(ctx.client, ctx.account, mailboxArg, uids, bodyOpts, ctx.store);
+      const mailbox = mailboxArg(g, liveUv);
+      const found = await fetchEmailsBatch(ctx.client, ctx.account, mailbox, uids, bodyOpts, ctx.store);
       // A connection that already had the folder selected does not see a
       // message that arrived since: the first FETCH for it comes back empty
       // and only brings the news that the folder grew; the next one finds it
@@ -1115,14 +1217,72 @@ export async function emailGet(
       const missing = wasOpen ? uids.filter((uid) => !found.has(uid)) : [];
       if (missing.length > 0) {
         await ctx.client.noop();
-        const again = await fetchEmailsBatch(ctx.client, ctx.account, mailboxArg, missing, bodyOpts, ctx.store);
+        const again = await fetchEmailsBatch(ctx.client, ctx.account, mailbox, missing, bodyOpts, ctx.store);
         for (const [uid, email] of again) found.set(uid, email);
       }
       return found;
     });
-    for (const e of group.entries) {
-      const meta = fetched.get(e.uid);
-      if (meta) list.push(meta);
+    for (const e of entries) {
+      const email = fetched.get(e.uid);
+      if (email) byId.set(e.id, email);
+    }
+  };
+
+  // Another label's copy of a message that was just read (see sharedGmailCopies).
+  const emailFromCopy = (source: JmapEmail, g: GetGroup, e: GetGroup["entries"][number]): JmapEmail | null => {
+    let from;
+    try {
+      from = decodeEmailId(source.id);
+    } catch {
+      return null;
+    }
+    const row = ctx.store.getEmailCacheRows(ctx.account.id, from.mailboxIdx, from.uidvalidity, [from.uid]).get(from.uid);
+    const email = emailFromRowOfCopy(ctx.account, mailboxArg(g, e.uidvalidity), e.uid, row, bodyOpts);
+    if (!email || !row) return null;
+    email.preview = source.preview;
+    email.keywords = { ...source.keywords };
+    // The copy's own row now answers for it too (a later request with bodies
+    // then needs no metadata FETCH).
+    ctx.store.upsertEmailCacheRows([{
+      accountId: ctx.account.id,
+      mailboxId: g.mailboxIdx,
+      uidvalidity: e.uidvalidity,
+      uid: e.uid,
+      size: row.size,
+      envelope: row.envelope,
+      bodystructure: row.bodystructure,
+      headersRaw: row.headers_raw,
+      headersFull: row.headers_full === 1,
+      preview: row.preview,
+    }]);
+    return email;
+  };
+
+  // The folder the connection has open goes first: its messages cost no SELECT.
+  const order = [...groups.values()].sort(
+    (a, b) => Number(!!b.row && isOpen(ctx.client, b.row.name)) - Number(!!a.row && isOpen(ctx.client, a.row.name)),
+  );
+  const lent = sharedGmailCopies(order, ctx, bodyOpts);
+  for (const g of order) await fetchLive(g, g.entries.filter((e) => !lent.has(e.id)));
+  for (const g of lent.size > 0 ? order : []) {
+    // What cannot be built from the other copy (it is gone, or its row cannot
+    // answer) is asked of the server after all.
+    const stillToFetch: GetGroup["entries"] = [];
+    for (const e of g.entries) {
+      if (!lent.has(e.id)) continue;
+      const source = byId.get(lent.get(e.id)!);
+      const email = source ? emailFromCopy(source, g, e) : null;
+      if (email) byId.set(e.id, email);
+      else stillToFetch.push(e);
+    }
+    await fetchLive(g, stillToFetch);
+  }
+
+  // Answer in the order of the request's folders, as before.
+  for (const g of groups.values()) {
+    for (const e of g.entries) {
+      const email = byId.get(e.id);
+      if (email) list.push(email);
       else notFound.push(e.id);
     }
   }

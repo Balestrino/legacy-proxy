@@ -11,6 +11,8 @@ import {
   mailboxSet,
 } from "../jmap/methods/mailbox.js";
 import {
+  folderOfEmailQuery,
+  foldersOfEmailIds,
   emailGet,
   emailQuery,
   emailSet,
@@ -46,6 +48,7 @@ import { resolveProvider } from "../auth/providers.js";
 import { openAccountCredentials } from "../auth/credentials.js";
 import type { MethodTable } from "../jmap/router.js";
 import { isTagCountQuery } from "../imap/search.js";
+import { fillGmailMessageIds } from "../imap/gmailIds.js";
 
 export interface LegacyContext {
   cfg: AppConfig;
@@ -179,22 +182,40 @@ function makeMethodTable(): Record<string, Handler> {
       ),
     "Email/query": async (a, c) => {
       const background = c.account.kind === "gmail" && isTagCountQuery(a);
+      fillGmailMessageIds(c);
       return c.pool.withConnection(c.account, background ? "background" : "interactive", (client) =>
         // Use the background connection throughout the count, including
         // the folder walk. A count must not acquire an interactive or bulk lease.
         emailQuery(a as never, { account: c.account, client, store: c.store, pool: background ? undefined : c.pool }),
         true,
+        background ? undefined : folderOfEmailQuery(a as never, c.account, c.store),
       );
     },
-    "Email/get": async (a, c) =>
-      c.pool.withConnection(c.account, "interactive", (client) =>
+    "Email/get": async (a, c) => {
+      const ids = (a as { ids?: unknown }).ids;
+      // A webmail that polls asks for no ids, only the state (Bulwark: every
+      // 20 s per open tab). That needs no connection; borrowing one made each
+      // poll wait for a NOOP or a login and kept one of the account's two
+      // connections from the user's own clicks meanwhile. With no ids the
+      // method never touches the connection.
+      if (Array.isArray(ids) && ids.length === 0) {
+        return emailGet(a as never, { account: c.account, client: undefined as never, store: c.store });
+      }
+      fillGmailMessageIds(c);
+      return c.pool.withConnection(c.account, "interactive", (client) =>
         emailGet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
         true,
-      ),
-    "Email/set": async (a, c) =>
-      c.pool.withConnection(c.account, c.account.kind === "gmail" ? "mutation" : "interactive", (client) =>
+        foldersOfEmailIds(ids, c.account, c.store),
+      );
+    },
+    "Email/set": async (a, c) => {
+      const { update, destroy } = a as { update?: Record<string, unknown> | null; destroy?: string[] | null };
+      return c.pool.withConnection(c.account, c.account.kind === "gmail" ? "mutation" : "interactive", (client) =>
         emailSet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
-      ),
+        false,
+        foldersOfEmailIds([...Object.keys(update ?? {}), ...(Array.isArray(destroy) ? destroy : [])], c.account, c.store),
+      );
+    },
     "Email/changes": async (a, c) =>
       emailChanges(a as never, { account: c.account, store: c.store }),
     "Email/queryChanges": async (a, c) =>

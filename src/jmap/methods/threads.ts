@@ -73,6 +73,21 @@ export function sameAsLastScan(
   return live.uidValidity === scan.uidvalidity && live.uidNext === scan.uidnext && live.messages === scan.messages;
 }
 
+// What LIST said of a folder when the scan last opened it and brought it up to
+// date. Gmail can count a folder differently in STATUS and in SELECT, and
+// lastingly so: on the pilot account the Inbox is 52,377 MESSAGES against
+// 52,374 EXISTS, All Mail 253,252 against 252,689. For such a folder the
+// comparison with the scan (which holds EXISTS) never matches, and every scan
+// opened it again, All Mail included, though nothing had changed; while a
+// scan runs, Gmail answers the account's other connections more slowly. A
+// STATUS equal to the one of the last visit says the same thing without the
+// SELECT. Kept in memory: after a restart each such folder is opened once.
+const statusAtScan = new Map<string, LiveMailboxStatus>();
+
+function sameStatus(live: LiveMailboxStatus, then: LiveMailboxStatus | undefined): boolean {
+  return then !== undefined && live.uidValidity === then.uidValidity && live.uidNext === then.uidNext && live.messages === then.messages;
+}
+
 // Bring the email_cache rows for one folder up to date with the live mailbox.
 // Assumes the mailbox is already SELECTed on `client`.
 async function syncMailboxScan(
@@ -91,6 +106,9 @@ async function syncMailboxScan(
   if (scan && scan.uidvalidity === uidvalidity && scan.uidnext === uidNext && scan.messages === exists) {
     return; // nothing arrived, nothing expunged
   }
+  // Gmail's id of each new message comes with the same FETCH (see emailGet).
+  const gmail = account.kind === "gmail";
+  const gmailId = gmail ? { emailId: true as const } : {};
 
   let startUid = 1;
   if (scan && scan.uidvalidity === uidvalidity) {
@@ -104,7 +122,7 @@ async function syncMailboxScan(
     const upserts: EmailCacheUpsert[] = [];
     for await (const msg of client.fetch(
       `${startUid}:*`,
-      { uid: true, envelope: true, internalDate: true, headers: THREAD_HEADER_FIELDS },
+      { uid: true, envelope: true, internalDate: true, headers: THREAD_HEADER_FIELDS, ...gmailId },
       { uid: true },
     )) {
       // `${x}:*` returns the highest-UID message even when x exceeds it. A
@@ -124,6 +142,7 @@ async function syncMailboxScan(
         uid: msg.uid,
         threadId: tid,
         internaldate: msg.internalDate ? new Date(msg.internalDate).getTime() : 0,
+        gmMsgid: gmail && msg.emailId ? String(msg.emailId) : null,
       });
     }
     store.upsertEmailCacheRows(upserts);
@@ -146,7 +165,7 @@ async function syncMailboxScan(
       for await (const msg of fetchByUid(
         client,
         gaps,
-        { uid: true, envelope: true, internalDate: true, headers: THREAD_HEADER_FIELDS },
+        { uid: true, envelope: true, internalDate: true, headers: THREAD_HEADER_FIELDS, ...gmailId },
       )) {
         if (msg.uid == null || !msg.envelope) continue;
         const hb =
@@ -163,6 +182,7 @@ async function syncMailboxScan(
           uid: msg.uid,
           threadId: tid,
           internaldate: msg.internalDate ? new Date(msg.internalDate).getTime() : 0,
+          gmMsgid: gmail && msg.emailId ? String(msg.emailId) : null,
         });
       }
       store.upsertEmailCacheRows(upserts);
@@ -240,7 +260,8 @@ async function scanThreadMailboxes(
       if (m.totalEmails === 0 && (scan?.messages ?? 0) === 0) continue;
       // Flags are mutable and not in the scan, so a flags build still reads them.
       const live = liveMailboxStatus(ctx.account.id, row.name);
-      if (!wantFlags && live && scan && sameAsLastScan(live, scan)) continue;
+      const statusKey = `${ctx.account.id}:${mailboxIdx}`;
+      if (!wantFlags && live && scan && (sameAsLastScan(live, scan) || sameStatus(live, statusAtScan.get(statusKey)))) continue;
       try {
         await withMailbox(client, row.name, async () => {
           await syncMailboxScan(client, ctx.account, mailboxIdx, ctx.store);
@@ -264,6 +285,8 @@ async function scanThreadMailboxes(
             }
           }
         });
+        // The folder is up to date as of this LIST, or later.
+        if (live) statusAtScan.set(statusKey, live);
       } catch (e) {
         // Skip folders we can't open; the index just won't include them.
         log.warn(

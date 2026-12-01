@@ -9,7 +9,7 @@ import { encodeBlobId, encodeEmailId, encodeMailboxId } from "../mapping/ids.js"
 import { parseHeaderBlock, asMessageIds, computeThreadIdFromHeaders, type ParsedHeader } from "./headers.js";
 import { imapErrorDetails } from "./client.js";
 import { fetchByUid } from "./uids.js";
-import type { AccountRow, MailboxRow, Store, EmailCacheUpsert } from "../state/store.js";
+import type { AccountRow, MailboxRow, Store, EmailCacheRow, EmailCacheUpsert } from "../state/store.js";
 import { log } from "../util/log.js";
 
 // The header fields threading and the default Email/get property set need:
@@ -19,8 +19,10 @@ import { log } from "../util/log.js";
 // `header:*` projection, so we only pull the full block on demand.
 export const THREAD_HEADER_FIELDS = ["message-id", "in-reply-to", "references"];
 
-function metaQuery(fullHeaders: boolean) {
+function metaQuery(fullHeaders: boolean, gmail: boolean) {
   return {
+    // Gmail's id of the message, the same under every label (see emailGet).
+    ...(gmail ? { emailId: true as const } : {}),
     uid: true as const,
     flags: true as const,
     size: true as const,
@@ -175,6 +177,8 @@ interface RawMeta {
   headersFull: boolean;
   preview: string | null;
   fromCache: boolean;
+  /** X-GM-MSGID on a Gmail account, when the answer or the cache has it. */
+  gmMsgid: string | null;
 }
 
 interface ProcessedMeta {
@@ -226,8 +230,9 @@ function headersToBuffer(headers: FetchMessageObject["headers"]): Buffer {
   return Buffer.alloc(0);
 }
 
-function rawFromFetch(msg: FetchMessageObject, headersFull: boolean): RawMeta {
+function rawFromFetch(msg: FetchMessageObject, headersFull: boolean, gmail: boolean): RawMeta {
   return {
+    gmMsgid: gmail && msg.emailId ? String(msg.emailId) : null,
     uid: msg.uid!,
     flags: new Set(msg.flags ?? []),
     size: msg.size ?? 0,
@@ -455,6 +460,75 @@ async function fetchPreviewsBatched(
   return out;
 }
 
+// The immutable facts of a message as the cache holds them, or null when the
+// row is missing, incomplete for this request or unreadable: the caller then
+// asks the server.
+function rawFromCacheRow(
+  uid: number,
+  row: EmailCacheRow | undefined,
+  needsFull: boolean,
+): RawMeta | null {
+  if (
+    !row ||
+    row.envelope === null ||
+    row.bodystructure === null ||
+    row.headers_raw === null ||
+    (needsFull && row.headers_full !== 1)
+  ) {
+    return null;
+  }
+  try {
+    const envelope = JSON.parse(row.envelope) as EnvelopeLike | null;
+    const bodystructure = JSON.parse(row.bodystructure);
+    // Rows written before the guards above can hold the string "null".
+    if (!envelope || !bodystructure) throw new Error("incomplete cache row");
+    return {
+      uid,
+      flags: null,
+      size: row.size ?? 0,
+      internaldate: row.internaldate,
+      envelope,
+      bodystructure,
+      headersRaw: Buffer.isBuffer(row.headers_raw) ? row.headers_raw : Buffer.from(row.headers_raw),
+      headersFull: row.headers_full === 1,
+      preview: row.preview,
+      fromCache: true,
+      gmMsgid: row.gm_msgid || null,
+    };
+  } catch {
+    // corrupt cache row
+    return null;
+  }
+}
+
+export function wantsBodyValues(opts: BodyFetchOpts): boolean {
+  return opts.fetchTextBodyValues === true || opts.fetchHTMLBodyValues === true || opts.fetchAllBodyValues === true;
+}
+
+/**
+ * The same message under another Gmail label, built without asking the server
+ * from the cached row of the copy that was read: one message, so the same
+ * envelope, structure and headers. Preview and keywords are left empty for the
+ * caller, who has them from that copy. Null when the row cannot answer.
+ */
+export function emailFromRowOfCopy(
+  account: AccountRow,
+  mailbox: MailboxRow,
+  uid: number,
+  row: EmailCacheRow | undefined,
+  opts: BodyFetchOpts,
+): JmapEmail | null {
+  const raw = rawFromCacheRow(uid, row, opts.needsFullHeaders === true);
+  if (!raw) return null;
+  try {
+    raw.flags = new Set();
+    return assembleEmail(account, mailbox, processMeta(account, mailbox, raw), "", {});
+  } catch (e) {
+    logUnmappable(mailbox, uid, e);
+    return null;
+  }
+}
+
 // Bulk fetch: serve immutable metadata from the SQLite cache when a Store is
 // supplied, FETCH only the cache misses (plus one cheap flags-only FETCH for
 // the hits, since flags are mutable), then batch previews and bodyValues
@@ -471,6 +545,7 @@ export async function fetchEmailsBatch(
   const out = new Map<number, JmapEmail>();
   if (uids.length === 0) return out;
   const needsFull = bodyOpts.needsFullHeaders === true;
+  const gmail = account.kind === "gmail";
 
   const cachedRows = store
     ? store.getEmailCacheRows(account.id, mailbox.id, mailbox.uidvalidity, uids)
@@ -478,47 +553,19 @@ export async function fetchEmailsBatch(
   const raws = new Map<number, RawMeta>();
   const missing: number[] = [];
   for (const uid of uids) {
-    const row = cachedRows.get(uid);
-    if (
-      row &&
-      row.envelope !== null &&
-      row.bodystructure !== null &&
-      row.headers_raw !== null &&
-      (!needsFull || row.headers_full === 1)
-    ) {
-      try {
-        const envelope = JSON.parse(row.envelope) as EnvelopeLike | null;
-        const bodystructure = JSON.parse(row.bodystructure);
-        // Rows written before the guards above can hold the string "null".
-        if (!envelope || !bodystructure) throw new Error("incomplete cache row");
-        raws.set(uid, {
-          uid,
-          flags: null,
-          size: row.size ?? 0,
-          internaldate: row.internaldate,
-          envelope,
-          bodystructure,
-          headersRaw: Buffer.isBuffer(row.headers_raw) ? row.headers_raw : Buffer.from(row.headers_raw),
-          headersFull: row.headers_full === 1,
-          preview: row.preview,
-          fromCache: true,
-        });
-        continue;
-      } catch {
-        // corrupt cache row: fall through to a live fetch
-      }
-    }
-    missing.push(uid);
+    const raw = rawFromCacheRow(uid, cachedRows.get(uid), needsFull);
+    if (raw) raws.set(uid, raw);
+    else missing.push(uid);
   }
 
   if (missing.length > 0) {
-    for await (const m of fetchByUid(client, missing, metaQuery(needsFull))) {
+    for await (const m of fetchByUid(client, missing, metaQuery(needsFull, gmail))) {
       // imapflow hands back every untagged FETCH that arrives during the
       // command, including the FLAGS-only ones a server pushes when another
       // session changes flags. Those carry no structure; keep the real answer.
       if (m.uid == null || !m.bodyStructure || !m.envelope) continue;
       try {
-        raws.set(m.uid, rawFromFetch(m, needsFull));
+        raws.set(m.uid, rawFromFetch(m, needsFull, gmail));
       } catch (e) {
         logUnmappable(mailbox, m.uid, e);
       }
@@ -535,10 +582,7 @@ export async function fetchEmailsBatch(
       logUnmappable(mailbox, uid, e);
     }
   }
-  const wantsBodies =
-    bodyOpts.fetchTextBodyValues === true ||
-    bodyOpts.fetchHTMLBodyValues === true ||
-    bodyOpts.fetchAllBodyValues === true;
+  const wantsBodies = wantsBodyValues(bodyOpts);
   const wantsPreview = bodyOpts.wantsPreview !== false;
   const bodyValuesByUid = wantsBodies
     ? await fetchBodyValuesBatched(
@@ -620,6 +664,7 @@ export async function fetchEmailsBatch(
         headersRaw: p.raw.headersRaw,
         headersFull: p.raw.headersFull,
         preview: previewByUid.get(p.raw.uid) ?? null,
+        gmMsgid: p.raw.gmMsgid,
       });
     }
     store.upsertEmailCacheRows(upserts);

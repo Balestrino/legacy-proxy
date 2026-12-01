@@ -52,6 +52,12 @@ function trackTraffic(entry: PoolEntry): PoolEntry {
   return entry;
 }
 
+// The folder a connection has selected, if any.
+function openFolder(entry: PoolEntry): string | undefined {
+  const mailbox = entry.client.mailbox;
+  return mailbox && typeof mailbox === "object" ? mailbox.path : undefined;
+}
+
 // Connection roles per account:
 //   - "interactive": JMAP method calls (the latency-sensitive path).
 //   - "bulk": blob downloads and thread-index scans — operations that can
@@ -93,6 +99,8 @@ export class ImapPool {
   // and the chain of dials for those that have not (see takeFree).
   private verified = new Set<number>();
   private dialLocks = new Map<number, Promise<void>>();
+  // Pool keys with a connection being opened ahead of need (see warmAnother).
+  private warming = new Set<string>();
 
   constructor(
     private cfg: AppConfig,
@@ -108,9 +116,10 @@ export class ImapPool {
     role: PoolRole,
     fn: (client: ImapFlow) => Promise<T>,
     retryRead = false,
+    prefer?: readonly string[],
   ): Promise<T> {
     for (let attempt = 0; ; attempt++) {
-      const lease = await this.acquire(account, role);
+      const lease = await this.acquire(account, role, prefer);
       try {
         return await fn(lease.client);
       } catch (error) {
@@ -128,18 +137,23 @@ export class ImapPool {
    * Borrow a connection with an explicit release. Prefer `withConnection`;
    * this exists for callers whose use outlives a single async scope, such as
    * the blob download route streaming a response body.
+   *
+   * `prefer` names the folders the caller is about to read (see byPreference).
    */
-  async acquire(account: AccountRow, role: PoolRole = "interactive"): Promise<Lease> {
+  async acquire(account: AccountRow, role: PoolRole = "interactive", prefer?: readonly string[]): Promise<Lease> {
     const key = `${account.id}:${role}`;
     const requestedAt = Date.now();
     for (;;) {
       if (this.closing) throw new Error("IMAP pool is closing");
       if (role === "mutation" && this.connectionCount(key) === 0) {
-        const warm = this.borrowForMutation(account.id, key);
+        const warm = this.borrowForMutation(account.id, key, prefer);
         if (warm) return warm;
       }
-      const entry = await this.takeFree(account, key, role, requestedAt);
-      if (entry) return this.leaseFor(key, entry);
+      const entry = await this.takeFree(account, key, role, requestedAt, prefer);
+      if (entry) {
+        if (prefer?.length && !prefer.includes(openFolder(entry) ?? "")) this.warmAnother(account, key, role);
+        return this.leaseFor(key, entry);
+      }
       // At the cap with everything busy: park until someone releases, then
       // re-run the whole selection (the freed entry may have died meanwhile).
       // A release may have happened while awaiting takeFree's null result.
@@ -149,10 +163,10 @@ export class ImapPool {
   }
 
   /** Save a Gmail login when a foreground socket is already free and fresh. */
-  private borrowForMutation(accountId: number, mutationKey: string): Lease | undefined {
+  private borrowForMutation(accountId: number, mutationKey: string, prefer?: readonly string[]): Lease | undefined {
     const interactiveKey = `${accountId}:interactive`;
     const now = Date.now();
-    const entry = this.entries.get(interactiveKey)?.find((candidate) =>
+    const entry = this.byPreference(this.entries.get(interactiveKey) ?? [], prefer).find((candidate) =>
       !candidate.busy && candidate.client.usable && now - candidate.lastUsed < NOOP_FRESHNESS_MS,
     );
     if (!entry) return undefined;
@@ -183,8 +197,10 @@ export class ImapPool {
     key: string,
     role: PoolRole,
     requestedAt: number,
+    prefer?: readonly string[],
+    dialOnly = false,
   ): Promise<PoolEntry | null> {
-    const list = [...(this.entries.get(key) ?? [])];
+    const list = dialOnly ? [] : this.byPreference(this.entries.get(key) ?? [], prefer);
     for (const entry of list) {
       if (entry.busy) continue;
       if (!entry.client.usable) {
@@ -261,6 +277,57 @@ export class ImapPool {
       // successful one a parked caller re-checks the cap.
       this.wake(key);
     }
+  }
+
+  /**
+   * A caller that named its folder got a connection that has to SELECT it: the
+   * role has no connection on that folder. While there is room under the cap,
+   * open one more in the background, so that the next folder does not take
+   * this one away again. A webmail page reads the folder and then the Drafts
+   * folder at every load; on one connection that is two SELECTs per page and a
+   * third for the message opened next. The caller does not wait for the dial.
+   *
+   * Only once the account's credentials have opened a connection in this
+   * process: a login that may be refused is left to the callers that wait for
+   * it (see takeFree).
+   */
+  private warmAnother(account: AccountRow, key: string, role: PoolRole): void {
+    if (this.closing || this.warming.has(key) || !this.verified.has(account.id)) return;
+    if (this.connectionCount(key) >= this.roleLimit(role)) return;
+    this.warming.add(key);
+    void this.takeFree(account, key, role, Date.now(), undefined, true)
+      .then((entry) => {
+        if (!entry) return;
+        entry.busy = false;
+        this.retireWhenIdle(key, entry);
+        this.wake(key);
+      })
+      // The dial accounted for its own failure; the next caller dials when it needs to.
+      .catch(() => {})
+      .finally(() => this.warming.delete(key));
+  }
+
+  /**
+   * The order in which a role's connections are offered to a caller.
+   *
+   * First one that already has a folder the caller will read selected (the
+   * earlier in `prefer`, the better): that call sends no SELECT, which Gmail
+   * answers in 0.2 to 1.5 s, and the other connection stays on its own folder
+   * instead of both being moved back and forth (the Inbox page, the Drafts
+   * lookup that rides on it, the page again).
+   *
+   * Then, and for a caller that names no folder, the one unused longest: a
+   * call for another folder displaces the folder read least recently, and a
+   * client that polls keeps the account's connections alive in turn rather
+   * than one of them only.
+   */
+  private byPreference(entries: readonly PoolEntry[], prefer?: readonly string[]): PoolEntry[] {
+    const rank = (entry: PoolEntry): number => {
+      const open = openFolder(entry);
+      const i = prefer && open !== undefined ? prefer.indexOf(open) : -1;
+      return i < 0 ? Number.MAX_SAFE_INTEGER : i;
+    };
+    return [...entries].sort((a, b) => rank(a) - rank(b) || a.lastUsed - b.lastUsed);
   }
 
   private roleLimit(role: PoolRole): number {
