@@ -11,7 +11,7 @@ import {
   mailboxSet,
 } from "../jmap/methods/mailbox.js";
 import {
-  folderInUseBy,
+  foldersInUseBy,
   folderOfEmailQuery,
   foldersOfEmailIds,
   emailGet,
@@ -70,8 +70,8 @@ type Handler = (
 // way at the same time as the Email/get of the message clicked.
 function noteFolder(method: "Email/query" | "Email/get", args: unknown, c: LegacyContext): void {
   if (c.account.kind !== "gmail") return;
-  const mailboxIdx = folderInUseBy(method, args, c.account);
-  if (mailboxIdx !== null) noteFolderInUse(c.account.id, mailboxIdx);
+  const use = foldersInUseBy(method, args, c.account);
+  if (use) noteFolderInUse(c.account.id, use.how, use.mailboxIdxs);
 }
 
 function makeMethodTable(): Record<string, Handler> {

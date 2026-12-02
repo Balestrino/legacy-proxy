@@ -5,14 +5,14 @@
 // the webmail is working in: Bulwark looks for the clicked message among the
 // thread's emails by id and shows it alone when it is not there.
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { ImapFlow } from "imapflow";
 import { Store, type AccountRow } from "../../src/state/store.js";
 import { noteFolderInUse, threadGet } from "../../src/jmap/methods/threads.js";
-import { folderInUseBy } from "../../src/jmap/methods/email.js";
+import { foldersInUseBy } from "../../src/jmap/methods/email.js";
 import { decodeEmailId, encodeEmailId, encodeMailboxId } from "../../src/mapping/ids.js";
 
 let dir: string;
@@ -76,13 +76,41 @@ describe("Thread/get on Gmail", () => {
     message("g1", 1000, ["[Gmail]/All Mail", "[Gmail]/Important", "INBOX"]);
     message("g2", 2000, ["[Gmail]/All Mail", "[Gmail]/Sent Mail", "[Gmail]/Important"]);
     message("g3", 3000, ["[Gmail]/All Mail", "INBOX"]);
-    noteFolderInUse(account.id, idx["[Gmail]/Important"]!);
+    noteFolderInUse(account.id, "page", [idx["[Gmail]/Important"]!]);
     // The third message is not in Important: its Inbox copy, as before.
     expect(await thread()).toEqual(["[Gmail]/Important", "[Gmail]/Important", "INBOX"]);
-    noteFolderInUse(account.id, idx["[Gmail]/All Mail"]!);
+    noteFolderInUse(account.id, "page", [idx["[Gmail]/All Mail"]!]);
     expect(await thread()).toEqual(["[Gmail]/All Mail", "[Gmail]/All Mail", "[Gmail]/All Mail"]);
-    noteFolderInUse(account.id, idx["INBOX"]!);
+    noteFolderInUse(account.id, "page", [idx["INBOX"]!]);
     expect(await thread()).toEqual(["INBOX", "[Gmail]/Sent Mail", "INBOX"]);
+  });
+
+  it("lists, for a page over several folders, the copy that page lists: the first of them by role", async () => {
+    const { account, idx, message, thread } = setup();
+    message("g1", 1000, ["[Gmail]/All Mail", "[Gmail]/Important", "INBOX", "Clients"]);
+    message("g2", 2000, ["[Gmail]/All Mail", "[Gmail]/Important", "Clients", "[Gmail]/Sent Mail"]);
+    message("g3", 3000, ["[Gmail]/All Mail", "[Gmail]/Sent Mail"]);
+    // Bulwark's unified view: Inbox, Important and the labels, not Sent or All Mail.
+    noteFolderInUse(account.id, "page", [idx["[Gmail]/Important"]!, idx["Clients"]!, idx["INBOX"]!]);
+    // The second message is in Sent too, which comes first by role but is not on the page.
+    expect(await thread()).toEqual(["INBOX", "Clients", "[Gmail]/Sent Mail"]);
+  });
+
+  it("lists the copy in the folder of the message opened a moment ago, and only for a moment", async () => {
+    const { account, idx, message, thread } = setup();
+    message("g1", 1000, ["[Gmail]/All Mail", "[Gmail]/Important", "INBOX", "Clients"]);
+    noteFolderInUse(account.id, "page", [idx["INBOX"]!]);
+    // Another tab listed the Inbox last; this click is on the row of the label's page.
+    noteFolderInUse(account.id, "opened", [idx["Clients"]!]);
+    expect(await thread()).toEqual(["Clients"]);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now + 5000);
+    try {
+      // An earlier click says nothing about this one: the page decides again.
+      expect(await thread()).toEqual(["INBOX"]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("gives the same emails whichever folder's row comes first, and a thread of one message one email", async () => {
@@ -118,26 +146,30 @@ describe("Thread/get on Gmail", () => {
   });
 });
 
-describe("the folder a client is working in", () => {
-  it("is the folder of a message page or of the one message opened with its body", () => {
-    const account = { id: 7 } as AccountRow;
-    const inbox = encodeMailboxId({ accountIdx: 7, mailboxIdx: 3 });
-    const email = encodeEmailId({ accountIdx: 7, mailboxIdx: 5, uidvalidity: 1, uid: 9 });
-    expect(folderInUseBy("Email/query", { filter: { inMailbox: inbox }, calculateTotal: true }, account)).toBe(3);
-    expect(folderInUseBy("Email/query", { filter: { operator: "AND", conditions: [{ inMailbox: inbox }, { text: "x" }] }, calculateTotal: true }, account)).toBe(3);
-    expect(folderInUseBy("Email/get", { ids: [email], fetchHTMLBodyValues: true }, account)).toBe(5);
+describe("the folders a client is working in", () => {
+  const account = { id: 7 } as AccountRow;
+  const inbox = encodeMailboxId({ accountIdx: 7, mailboxIdx: 3 });
+  const label = encodeMailboxId({ accountIdx: 7, mailboxIdx: 4 });
+  const email = encodeEmailId({ accountIdx: 7, mailboxIdx: 5, uidvalidity: 1, uid: 9 });
+
+  it("are the folder of a message page, the folders of a page over several, or that of the one message opened with its body", () => {
+    expect(foldersInUseBy("Email/query", { filter: { inMailbox: inbox }, calculateTotal: true }, account)).toEqual({ how: "page", mailboxIdxs: [3] });
+    expect(foldersInUseBy("Email/query", { filter: { operator: "AND", conditions: [{ inMailbox: inbox }, { text: "x" }] }, calculateTotal: true }, account))
+      .toEqual({ how: "page", mailboxIdxs: [3] });
+    const several = { operator: "OR", conditions: [{ inMailbox: inbox }, { inMailbox: label }] };
+    expect(foldersInUseBy("Email/query", { filter: several, calculateTotal: true }, account)).toEqual({ how: "page", mailboxIdxs: [3, 4] });
+    expect(foldersInUseBy("Email/query", { filter: { operator: "AND", conditions: [several, { notKeyword: "$seen" }] }, calculateTotal: true }, account))
+      .toEqual({ how: "page", mailboxIdxs: [3, 4] });
+    expect(foldersInUseBy("Email/get", { ids: [email], fetchHTMLBodyValues: true }, account)).toEqual({ how: "opened", mailboxIdxs: [5] });
   });
 
-  it("is not told by a lookup, a count, a list of several emails or another account's ids", () => {
-    const account = { id: 7 } as AccountRow;
-    const inbox = encodeMailboxId({ accountIdx: 7, mailboxIdx: 3 });
-    const email = encodeEmailId({ accountIdx: 7, mailboxIdx: 5, uidvalidity: 1, uid: 9 });
-    expect(folderInUseBy("Email/query", { filter: { inMailbox: inbox } }, account)).toBeNull();            // recipient lookup in Sent
-    expect(folderInUseBy("Email/query", { filter: { hasKeyword: "$draft" }, calculateTotal: true }, account)).toBeNull();
-    expect(folderInUseBy("Email/get", { ids: [email] }, account)).toBeNull();                              // list properties
-    expect(folderInUseBy("Email/get", { ids: [email, email], fetchAllBodyValues: true }, account)).toBeNull();
-    expect(folderInUseBy("Email/get", { ids: ["not-an-id"], fetchAllBodyValues: true }, account)).toBeNull();
-    expect(folderInUseBy("Email/get", { ids: [email], fetchAllBodyValues: true }, { id: 8 } as AccountRow)).toBeNull();
-    expect(folderInUseBy("Email/query", { filter: { inMailbox: inbox }, calculateTotal: true }, { id: 8 } as AccountRow)).toBeNull();
+  it("are not told by a lookup, a count, a list of several emails or another account's ids", () => {
+    expect(foldersInUseBy("Email/query", { filter: { inMailbox: inbox } }, account)).toBeNull();            // recipient lookup in Sent
+    expect(foldersInUseBy("Email/query", { filter: { hasKeyword: "$draft" }, calculateTotal: true }, account)).toBeNull();
+    expect(foldersInUseBy("Email/get", { ids: [email] }, account)).toBeNull();                              // list properties
+    expect(foldersInUseBy("Email/get", { ids: [email, email], fetchAllBodyValues: true }, account)).toBeNull();
+    expect(foldersInUseBy("Email/get", { ids: ["not-an-id"], fetchAllBodyValues: true }, account)).toBeNull();
+    expect(foldersInUseBy("Email/get", { ids: [email], fetchAllBodyValues: true }, { id: 8 } as AccountRow)).toBeNull();
+    expect(foldersInUseBy("Email/query", { filter: { inMailbox: inbox }, calculateTotal: true }, { id: 8 } as AccountRow)).toBeNull();
   });
 });

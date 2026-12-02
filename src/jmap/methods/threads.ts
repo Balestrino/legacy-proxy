@@ -587,32 +587,59 @@ export async function threadGet(
   };
 }
 
-// The folder the webmail is showing, per account: the one it last listed as
-// a page or last opened a message in (see noteFolderInUse).
-const folderInUse = new Map<number, number>();
+// The folders the webmail is showing, per account: those of the page it last
+// listed, and the folder of the message it opened a moment ago (see
+// noteFolderInUse).
+const foldersInUse = new Map<number, { page: ReadonlySet<number>; opened?: { mailboxIdx: number; at: number } }>();
+// A click sends the message's Email/get and the conversation's Thread/get at
+// the same time. The folder of an opened message counts for that long: later
+// it is the folder of an earlier click, not of this one.
+const OPENED_FOR_MS = 3000;
 
 /**
- * Record the folder a client is working in: the folder of the page it just
- * listed, or of the message it just opened. Thread/get carries no folder, and
+ * Record the folders a client is working in. Thread/get carries no folder, and
  * on Gmail it has to choose one copy of each message (see readThreadMembers).
+ * `page`: the folder, or the folders, of the message list it just loaded.
+ * `opened`: the folder of the one message it just opened.
  */
-export function noteFolderInUse(accountId: number, mailboxIdx: number): void {
-  folderInUse.set(accountId, mailboxIdx);
+export function noteFolderInUse(accountId: number, how: "page" | "opened", mailboxIdxs: readonly number[]): void {
+  if (mailboxIdxs.length === 0) return;
+  if (how === "page") foldersInUse.set(accountId, { page: new Set(mailboxIdxs) });
+  else {
+    const was = foldersInUse.get(accountId);
+    foldersInUse.set(accountId, { page: was?.page ?? new Set(), opened: { mailboxIdx: mailboxIdxs[0]!, at: Date.now() } });
+  }
 }
 
-// Which copy of a Gmail message stands for it in a conversation, when the
-// message is in no folder the client is using: the folder a person would look
-// for it in first. A label of the user's comes before Gmail's own views.
+// Which copy of a Gmail message stands for it, when the message is in no
+// folder the client is using: the folder a person would look for it in first.
+// A label of the user's comes before Gmail's own views.
 const COPY_ORDER: (string | null)[] = ["inbox", "sent", "drafts", null, "archive", "important", "flagged", "all", "junk", "trash"];
 
-function copyRank(ctx: ThreadCtx): (mailboxIdx: number) => number {
-  const rows = ctx.store.prep(`SELECT id, role FROM mailbox WHERE account_id = ?`).all(ctx.account.id) as { id: number; role: string | null }[];
-  const inUse = folderInUse.get(ctx.account.id);
+/**
+ * The order of preference among the folders a Gmail message is filed under,
+ * lowest first, by the folder's role alone: what a list over several folders
+ * uses to show one copy of each message (emailQuery), and what Thread/get
+ * falls back on.
+ */
+export function copyRankByRole(store: Store, accountId: number): (mailboxIdx: number) => number {
+  const rows = store.prep(`SELECT id, role FROM mailbox WHERE account_id = ?`).all(accountId) as { id: number; role: string | null }[];
   const rank = new Map(rows.map((r) => {
     const i = COPY_ORDER.indexOf(r.role);
     return [r.id, i < 0 ? COPY_ORDER.indexOf(null) : i] as const;
   }));
-  return (mailboxIdx) => (mailboxIdx === inUse ? -1 : rank.get(mailboxIdx) ?? COPY_ORDER.length);
+  return (mailboxIdx) => rank.get(mailboxIdx) ?? COPY_ORDER.length;
+}
+
+// For Thread/get: the folder of the message opened a moment ago first, then
+// the folders of the page (among several, by role: the copy the page itself
+// lists), then by role.
+function copyRank(ctx: ThreadCtx): (mailboxIdx: number) => number {
+  const byRole = copyRankByRole(ctx.store, ctx.account.id);
+  const inUse = foldersInUse.get(ctx.account.id);
+  const opened = inUse?.opened && Date.now() - inUse.opened.at < OPENED_FOR_MS ? inUse.opened.mailboxIdx : undefined;
+  return (mailboxIdx) =>
+    mailboxIdx === opened ? -200 : inUse?.page.has(mailboxIdx) ? byRole(mailboxIdx) - 100 : byRole(mailboxIdx);
 }
 
 /**
@@ -629,10 +656,11 @@ function copyRank(ctx: ThreadCtx): (mailboxIdx: number) => number {
  * clicked among the thread's emails by id; when it is not there it shows that
  * message alone. Moving a conversation likewise takes the thread's emails that
  * are in the folder it is moved from. So the copy listed is the one in the
- * folder the client is using, and otherwise the one in the folder that comes
- * first in COPY_ORDER. A client with two folders of one Gmail account open at
- * once (two tabs) can be answered for the other folder; a conversation then
- * opens on the clicked message alone.
+ * folder the client is using (see copyRank), and otherwise the one in the
+ * folder that comes first in COPY_ORDER. A client with two folders of one
+ * Gmail account open at once (two tabs) can be answered for the other folder
+ * when the Thread/get arrives before the message's own Email/get; a
+ * conversation then opens on the clicked message alone.
  *
  * Rows without the id yet (see imap/gmailIds.ts) are all listed, as before.
  * Other servers: every row is its own message.

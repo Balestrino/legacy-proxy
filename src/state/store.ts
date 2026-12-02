@@ -1075,6 +1075,40 @@ export class Store {
     txn(rows);
   }
 
+  /**
+   * Arrival time of the given rows of a folder, for those that have one. Only
+   * that column: a query over a large folder asks it for every hit, and whole
+   * rows (envelope, structure, headers) are megabytes it would throw away.
+   */
+  internalDatesOf(accountId: number, mailboxId: number, uidvalidity: number, uids: number[]): Map<number, number> {
+    const out = new Map<number, number>();
+    for (let i = 0; i < uids.length; i += Store.IN_CHUNK) {
+      const chunk = uids.slice(i, i + Store.IN_CHUNK);
+      const rows = this.prep(
+        `SELECT uid, internaldate FROM email_cache
+         WHERE account_id = ? AND mailbox_id = ? AND uidvalidity = ? AND internaldate > 0
+         AND uid IN (${chunk.map(() => "?").join(",")})`,
+      ).all(accountId, mailboxId, uidvalidity, ...chunk) as { uid: number; internaldate: number }[];
+      for (const r of rows) out.set(r.uid, r.internaldate);
+    }
+    return out;
+  }
+
+  /** Gmail's message id of the given rows of a folder, for those that have one. */
+  gmailIdsOf(accountId: number, mailboxId: number, uids: number[]): Map<number, string> {
+    const out = new Map<number, string>();
+    for (let i = 0; i < uids.length; i += Store.IN_CHUNK) {
+      const chunk = uids.slice(i, i + Store.IN_CHUNK);
+      const rows = this.prep(
+        `SELECT uid, gm_msgid FROM email_cache
+         WHERE account_id = ? AND mailbox_id = ? AND gm_msgid <> ''
+         AND uid IN (${chunk.map(() => "?").join(",")})`,
+      ).all(accountId, mailboxId, ...chunk) as { uid: number; gm_msgid: string }[];
+      for (const r of rows) out.set(r.uid, r.gm_msgid);
+    }
+    return out;
+  }
+
   /** UIDs of a folder whose Gmail message id has not been asked yet, newest first. */
   uidsWithoutGmailId(accountId: number, mailboxId: number, limit: number): number[] {
     const rows = this.prep(

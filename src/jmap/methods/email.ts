@@ -7,12 +7,12 @@ import { dateMs, emailFromRowOfCopy, fetchEmailsBatch, isoDate, wantsBodyValues,
 import { withMailbox } from "../../imap/client.js";
 import { fetchByUid } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
-import { compileFilter, isTagCountQuery, UnsupportedFilter, type Filter } from "../../imap/search.js";
+import { compileFilter, filterKeywords, isTagCountQuery, splitFolderChoice, UnsupportedFilter, wantsOnlyUnread, type Filter } from "../../imap/search.js";
 import { listMailboxes, liveMailboxStatus, recordMailboxUpdates, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { headersToEmailHeaders, projectHeaderProp } from "../../imap/headers.js";
-import { buildThreadIndex, folderThreadLookup, scannedFolderUids, threadLookup } from "./threads.js";
+import { buildThreadIndex, copyRankByRole, folderThreadLookup, scannedFolderUids, threadLookup } from "./threads.js";
 import { keywordToFlag } from "../../mapping/flags.js";
 import { buildRfc822, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
 import { readBlob } from "../blobs.js";
@@ -135,6 +135,20 @@ interface FolderCountEntry {
   lastUsed: number;
   /** What it takes to search the folder again for this entry. */
   scan: FolderScan;
+  /** Fresh only while HIGHESTMODSEQ stands: its filter asks about a flag other than read/unread and `$label:`. */
+  strict?: boolean;
+}
+
+// Marks the kept results of a query over a choice of folders whose filter asks
+// about a keyword: any keyword written through Email/set drops them.
+const ANY_KEYWORD = "*";
+
+/** Forget the kept results of folder-choice queries that depend on keywords (see ANY_KEYWORD). */
+function dropKeptKeywordResults(accountId: number): void {
+  const prefix = `${accountId}|`;
+  for (const [k, entry] of folderCounts) {
+    if (k.startsWith(prefix) && entry.labels.includes(ANY_KEYWORD)) folderCounts.delete(k);
+  }
 }
 const folderCounts = new Map<string, FolderCountEntry>();
 const folderCountGeneration = new Map<number, number>();
@@ -157,6 +171,8 @@ function folderCountStamp(live: LiveMailboxStatus): string {
 
 function folderCountFresh(entry: FolderCountEntry, live: LiveMailboxStatus, gmail: boolean): boolean {
   if (entry.modseq !== undefined && entry.modseq === live.highestModseq) return true;
+  // The four counts do not see a flag put on a message that was already there.
+  if (entry.strict) return false;
   return gmail && live.unseen !== undefined && entry.counts === folderCountStamp(live) &&
     Date.now() - entry.storedAt < FOLDER_COUNT_MAX_AGE_MS;
 }
@@ -404,10 +420,14 @@ export async function emailQuery(
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const filter = args.filter ?? ({} as Filter);
+  // Several folders at once (Bulwark's unified views): each named folder is
+  // searched for the rest of the filter. See emailQueryAccountWideFull.
+  const choice = splitFolderChoice(filter);
+  const searched = choice ? choice.rest : filter;
 
   let imapFilter;
   try {
-    imapFilter = compileFilter(filter, {
+    imapFilter = compileFilter(searched, {
       dialect: ctx.account.kind === "gmail" ? "gmail" : "generic",
     });
   } catch (e) {
@@ -424,12 +444,26 @@ export async function emailQuery(
   const ascending = sort[0]?.isAscending === true;
   const lim = Math.min(args.limit ?? 50, 500);
 
-  const inMailbox = findInMailbox(filter);
+  const inMailbox = choice ? null : findInMailbox(filter);
+  let chosen: Set<number> | undefined;
+  if (choice) {
+    chosen = new Set();
+    for (const enc of choice.mailboxes) {
+      let m;
+      try {
+        m = decodeMailboxId(enc);
+      } catch {
+        throw invalidArguments(`invalid inMailbox id: ${enc}`);
+      }
+      if (m.accountIdx === ctx.account.id) chosen.add(m.mailboxIdx);
+    }
+  }
   const full = inMailbox
     ? await emailQuerySingleMailboxFull(ctx, filter, imapFilter, inMailbox, sort, ascending, needsFetch)
     : await emailQueryAccountWideFull(
-        ctx, filter, imapFilter, sort, ascending, needsFetch,
+        ctx, searched, imapFilter, sort, ascending, needsFetch,
         isTagCountQuery(args as unknown as Record<string, unknown>),
+        chosen,
       );
 
   let orderedIds = full.ids;
@@ -800,11 +834,11 @@ async function searchSelectedFolder(client: ImapFlow, scan: FolderScan, wasOpen:
   >();
   let toFetch = uids;
   if (!needsFetch) {
-    const cachedRows = store.getEmailCacheRows(accountId, idx, uidvalidity, uids);
+    const dates = store.internalDatesOf(accountId, idx, uidvalidity, uids);
     toFetch = [];
     for (const uid of uids) {
-      const row = cachedRows.get(uid);
-      if (row && row.internaldate > 0) meta.set(uid, { receivedAt: row.internaldate });
+      const date = dates.get(uid);
+      if (date !== undefined) meta.set(uid, { receivedAt: date });
       else toFetch.push(uid);
     }
   }
@@ -835,6 +869,49 @@ async function searchSelectedFolder(client: ImapFlow, scan: FolderScan, wasOpen:
   return found;
 }
 
+// The merged answer of the last queries over a choice of folders, with the
+// per-folder hits it was made from (compared by identity: a kept folder
+// answers with the same array until it is searched again).
+const mergedChoices = new Map<string, { parts: SortableHit[][]; ids: string[] }>();
+const MERGED_CHOICES_MAX = 6;
+
+/**
+ * A Gmail message filed under several of the folders a query walked is a hit
+ * in each of them. Keep one hit per message (same X-GM-MSGID, see emailGet),
+ * at the place of the first: the copy in the folder that comes first by role,
+ * which is also the copy Thread/get lists while those folders are the page
+ * (copyRank in threads.ts), so the email a click names is among the thread's.
+ * Hits whose row has no id yet are all kept.
+ */
+function oneCopyPerGmailMessage(hits: SortableHit[], ctx: MailCtx): SortableHit[] {
+  const byFolder = new Map<number, number[]>();
+  for (const h of hits) {
+    const uids = byFolder.get(h.mailboxIdx);
+    if (uids) uids.push(h.uid);
+    else byFolder.set(h.mailboxIdx, [h.uid]);
+  }
+  if (byFolder.size < 2) return hits;
+  const gmOf = new Map<number, Map<number, string>>();
+  for (const [mailboxIdx, uids] of byFolder) gmOf.set(mailboxIdx, ctx.store.gmailIdsOf(ctx.account.id, mailboxIdx, uids));
+  const rank = copyRankByRole(ctx.store, ctx.account.id);
+  const out: SortableHit[] = [];
+  const at = new Map<string, number>();
+  for (const h of hits) {
+    const gm = gmOf.get(h.mailboxIdx)?.get(h.uid);
+    const first = gm === undefined ? undefined : at.get(gm);
+    if (gm === undefined || first === undefined) {
+      if (gm !== undefined) at.set(gm, out.length);
+      out.push(h);
+      continue;
+    }
+    const kept = out[first]!;
+    // Two rows of ONE folder are two messages, whatever their ids say.
+    if (kept.mailboxIdx === h.mailboxIdx) out.push(h);
+    else if (rank(h.mailboxIdx) < rank(kept.mailboxIdx)) out[first] = h;
+  }
+  return out;
+}
+
 // Account-wide Email/query. Spec-compliant fallback for clients that don't pin
 // a mailbox; the IMAP SEARCH happens once per folder. Slow on large accounts,
 // but the fast path remains pinned-mailbox queries that share the cache.
@@ -857,7 +934,16 @@ async function emailQueryAccountWideFull(
   ascending: boolean,
   needsFetch: boolean,
   keepFolderCounts = false,
+  // Only these folders (a query over a choice of folders, see emailQuery).
+  // Their hits are kept like those of the tag counters: a view over twenty
+  // folders is a SELECT and a SEARCH in each, and its next page or reload
+  // should pay only for the folders that changed.
+  chosen?: ReadonlySet<number>,
 ): Promise<{ ids: string[]; queryState: string }> {
+  if (chosen) keepFolderCounts = true;
+  const keywords = chosen ? filterKeywords(filter) : [];
+  const strictKeep = keywords.some((k) => k !== "$seen" && !k.startsWith("$label:"));
+  const onlyUnread = chosen !== undefined && wantsOnlyUnread(filter);
   const otherThan = findInMailboxOtherThan(filter);
   const excludedIdxs = new Set<number>();
   if (otherThan) {
@@ -898,6 +984,9 @@ async function emailQueryAccountWideFull(
   for (const m of all) {
     const idx = decodeMailboxId(m.id).mailboxIdx;
     if (excludedIdxs.has(idx)) continue;
+    if (chosen && !chosen.has(idx)) continue;
+    // Nothing unread there, says the LIST of a moment ago.
+    if (onlyUnread && m.unreadEmails === 0) continue;
     if (gmailDraftsId !== undefined && idx !== gmailDraftsId) continue;
     // An empty folder can't contribute matches; skip the SELECT + SEARCH
     // round trips. The count comes from the cached LIST STATUS (<=30s stale,
@@ -914,6 +1003,11 @@ async function emailQueryAccountWideFull(
     client: ImapFlow,
     whileSelected?: (client: ImapFlow, wasOpen: boolean) => Promise<void>,
   ): Promise<SortableHit[]> => {
+    // imapflow asks the server about a folder (LIST "" name) before the first
+    // SELECT of it on a connection: one more round trip per folder, 0.15 to
+    // 0.8 s each on Gmail. One LIST of everything tells it about them all.
+    const known = (client as unknown as { folders?: Map<string, unknown> }).folders;
+    if (targets.length > 2 && known instanceof Map && !known.has(row.name)) await client.list();
     const wasOpen = isOpen(client, row.name);
     return withMailbox(client, row.name, async () => {
       const found = await searchSelectedFolder(client, scan, wasOpen);
@@ -923,6 +1017,10 @@ async function emailQueryAccountWideFull(
   };
 
   const gmail = ctx.account.kind === "gmail";
+  // A walk over a choice of folders also uses the connection this request
+  // holds, which would otherwise wait idle for the bulk connection to do them
+  // all: two folders at a time instead of one.
+  let ownInUse = false;
   const generation = folderCountGeneration.get(ctx.account.id) ?? 0;
   const sameGeneration = (): boolean => (folderCountGeneration.get(ctx.account.id) ?? 0) === generation;
   const perFolder = await mapWithConcurrency(targets, ACCOUNT_SCAN_CONCURRENCY, async (t) => {
@@ -977,15 +1075,26 @@ async function emailQueryAccountWideFull(
       // Gmail draft markers need only one folder. Use the connection
       // already held by this request so an account-wide index scan on
       // the bulk connection cannot also occupy an interactive slot.
-      const found = !ctx.pool || gmailDraftsId !== undefined
-        ? await scanFolder(scan, t.row, ctx.client, refreshOthers)
-        : await ctx.pool.withConnection(ctx.account, "bulk", (client) =>
-            scanFolder(scan, t.row, client, refreshOthers),
-          );
+      let found: SortableHit[];
+      if (!ctx.pool || gmailDraftsId !== undefined) {
+        found = await scanFolder(scan, t.row, ctx.client, refreshOthers);
+      } else if (chosen && !ownInUse) {
+        ownInUse = true;
+        try {
+          found = await scanFolder(scan, t.row, ctx.client, refreshOthers);
+        } finally {
+          ownInUse = false;
+        }
+      } else {
+        found = await ctx.pool.withConnection(ctx.account, "bulk", (client) =>
+          scanFolder(scan, t.row, client, refreshOthers),
+        );
+      }
       if (keep && sameGeneration()) {
         const now = Date.now();
         const stamp = { counts: folderCountStamp(keep.live), modseq: keep.live.highestModseq, storedAt: now };
-        storeFolderCount(keep.key, { found, ...stamp, labels: labelKeywords(filter), lastUsed: now, scan });
+        const labels = keywords.length > 0 ? [...labelKeywords(filter), ANY_KEYWORD] : labelKeywords(filter);
+        storeFolderCount(keep.key, { found, ...stamp, labels, lastUsed: now, scan, ...(strictKeep ? { strict: true } : {}) });
         for (const other of refreshed) {
           // Not if its own query read or replaced it meanwhile: that one has newer hits.
           if (folderCounts.get(other.key) === other.entry) {
@@ -1006,12 +1115,25 @@ async function emailQueryAccountWideFull(
       return [] as SortableHit[];
     }
   });
-  const hits: SortableHit[] = perFolder.flat();
+  const queryState = encodeEmailState({ uidvalidity: 0, modseq: ctx.store.getState(ctx.account.id, "email") });
+  // The next page or reload of a view over a choice of folders finds the same
+  // kept hits in every folder: the merged list of the last time still stands.
+  // (Tens of thousands of hits take seconds to sort and tell apart.)
+  const mergedKey = chosen
+    ? `${ctx.account.id}|${stableHash(filter)}|${JSON.stringify(sort)}|${ascending}|${targets.map((t) => t.idx).join(",")}`
+    : undefined;
+  const merged = mergedKey ? mergedChoices.get(mergedKey) : undefined;
+  if (merged && merged.parts.length === perFolder.length && merged.parts.every((p, i) => p === perFolder[i])) {
+    return { ids: merged.ids, queryState };
+  }
+
+  let hits: SortableHit[] = perFolder.flat();
 
   const effectiveSort: SortSpec[] = sort.length
     ? sort
     : [{ property: "receivedAt", isAscending: ascending }];
   hits.sort((a, b) => compareHits(a, b, effectiveSort));
+  if (chosen && gmail) hits = oneCopyPerGmailMessage(hits, ctx);
   const orderedIds = hits.map((h) =>
     encodeEmailId({
       accountIdx: ctx.account.id,
@@ -1020,10 +1142,15 @@ async function emailQueryAccountWideFull(
       uid: h.uid,
     }),
   );
-  return {
-    ids: orderedIds,
-    queryState: encodeEmailState({ uidvalidity: 0, modseq: ctx.store.getState(ctx.account.id, "email") }),
-  };
+  if (mergedKey) {
+    mergedChoices.delete(mergedKey);
+    mergedChoices.set(mergedKey, { parts: perFolder, ids: orderedIds });
+    for (const k of mergedChoices.keys()) {
+      if (mergedChoices.size <= MERGED_CHOICES_MAX) break;
+      mergedChoices.delete(k);
+    }
+  }
+  return { ids: orderedIds, queryState };
 }
 
 /**
@@ -1072,28 +1199,37 @@ export function folderOfEmailQuery(args: { filter?: unknown } | undefined, accou
 }
 
 /**
- * The folder a client works in, as far as an Email/query or Email/get shows
- * it: the folder of a page (a query on one folder that asks for the total, as
- * a message list does; a recipient lookup in Sent does not), or the folder of
- * the one message opened with its body. For Thread/get on Gmail, which has to
- * choose a copy of each message without being told a folder (see threads.ts).
+ * The folders a client works in, as far as an Email/query or Email/get shows
+ * them. `page`: the folder of a message list (a query on one folder that asks
+ * for the total, as a page does; a recipient lookup in Sent does not), or the
+ * folders of a list over a choice of them. `opened`: the folder of the one
+ * message opened with its body. For Thread/get on Gmail, which has to choose a
+ * copy of each message without being told a folder (see threads.ts).
  */
-export function folderInUseBy(method: "Email/query" | "Email/get", args: unknown, account: AccountRow): number | null {
+export function foldersInUseBy(
+  method: "Email/query" | "Email/get",
+  args: unknown,
+  account: AccountRow,
+): { how: "page" | "opened"; mailboxIdxs: number[] } | null {
   const a = (args ?? {}) as Record<string, unknown>;
+  const own = (encoded: string): number[] => {
+    const m = decodeMailboxId(encoded);
+    return m.accountIdx === account.id ? [m.mailboxIdx] : [];
+  };
   try {
     if (method === "Email/query") {
       const filter = a.filter;
       if (a.calculateTotal !== true || !filter || typeof filter !== "object") return null;
-      const inMailbox = findInMailbox(filter as Filter);
-      if (!inMailbox) return null;
-      const m = decodeMailboxId(inMailbox);
-      return m.accountIdx === account.id ? m.mailboxIdx : null;
+      const choice = splitFolderChoice(filter as Filter);
+      const inMailbox = choice ? null : findInMailbox(filter as Filter);
+      const mailboxIdxs = choice ? choice.mailboxes.flatMap(own) : inMailbox ? own(inMailbox) : [];
+      return mailboxIdxs.length > 0 ? { how: "page", mailboxIdxs } : null;
     }
     const ids = a.ids;
     if (!Array.isArray(ids) || ids.length !== 1 || typeof ids[0] !== "string") return null;
     if (a.fetchTextBodyValues !== true && a.fetchHTMLBodyValues !== true && a.fetchAllBodyValues !== true) return null;
     const e = decodeEmailId(ids[0]);
-    return e.accountIdx === account.id ? e.mailboxIdx : null;
+    return e.accountIdx === account.id ? { how: "opened", mailboxIdxs: [e.mailboxIdx] } : null;
   } catch {
     return null;
   }
@@ -1454,6 +1590,9 @@ export async function emailSet(
     invalidateSearchCacheForAccount(ctx.account.id);
     const labels = updatedLabelKeywords(args.update as Record<string, unknown> | undefined);
     if (!labels || labels.size > 0) invalidateFolderCounts(ctx.account.id, labels ?? undefined);
+    const writesKeywords = Object.values(args.update ?? {}).some((patch) =>
+      !!patch && typeof patch === "object" && Object.keys(patch).some((k) => k === "keywords" || k.startsWith("keywords/")));
+    if (writesKeywords || destroyed.length > 0) dropKeptKeywordResults(ctx.account.id);
     ctx.store.recordChanges(ctx.account.id, "email", {
       created: Object.entries(created).map(([, r]) => (r as { id: string }).id),
       updated: Object.keys(updated),

@@ -66,13 +66,75 @@ export function compileFilter(filter: Filter, opts: CompileOpts = {}): ImapSearc
       return mergeAnd(filter.conditions.map((c) => compileFilter(c, opts)));
     }
     if (filter.operator === "OR") {
-      return { or: filter.conditions.map((c) => compileFilter(c, opts)) };
+      return { or: filter.conditions.map((c) => searchTerm(c, opts)) };
     }
     if (filter.operator === "NOT") {
-      return { not: { or: filter.conditions.map((c) => compileFilter(c, opts)) } };
+      return { not: { or: filter.conditions.map((c) => searchTerm(c, opts)) } };
     }
   }
   return compileLeaf(filter as FilterCondition, opts);
+}
+
+// A branch of OR or NOT has to be something the server can search for. A
+// condition that the proxy answers by other means (inMailbox: it selects the
+// folder; hasAttachment, the thread conditions) compiles to nothing, and
+// "OR" with an empty side is a command no server can parse: Gmail answered
+// BAD to it in every folder of the account, for a minute, and the client got
+// an empty list (Bulwark's view over several folders, 2026-12-02). Say so at
+// once instead. The one such filter the proxy does answer, a choice of
+// folders, is taken out before compiling (see splitFolderChoice).
+function searchTerm(filter: Filter, opts: CompileOpts): ImapSearch {
+  const term = compileFilter(filter, opts);
+  if (Object.keys(term).length === 0) {
+    throw new UnsupportedFilter("a condition under OR or NOT cannot be searched for on the mail server");
+  }
+  return term;
+}
+
+/**
+ * A query over a choice of folders: `OR` of nothing but `inMailbox` conditions,
+ * alone or as one branch of an `AND`. Returns the folders and what is left of
+ * the filter to search each of them for; null for any other filter, and when
+ * what is left names a folder itself.
+ */
+export function splitFolderChoice(filter: Filter): { mailboxes: string[]; rest: Filter } | null {
+  const choice = (f: Filter): string[] | null => {
+    if (!("operator" in f) || f.operator !== "OR" || !Array.isArray(f.conditions) || f.conditions.length === 0) return null;
+    const ids: string[] = [];
+    for (const c of f.conditions) {
+      if (!c || typeof c !== "object" || "operator" in c) return null;
+      if (Object.keys(c).length !== 1 || typeof c.inMailbox !== "string") return null;
+      ids.push(c.inMailbox);
+    }
+    return ids;
+  };
+  const namesFolder = (f: Filter): boolean =>
+    "operator" in f ? f.conditions.some(namesFolder) : f.inMailbox !== undefined || f.inMailboxOtherThan !== undefined;
+  const top = choice(filter);
+  if (top) return { mailboxes: top, rest: {} };
+  if (!("operator" in filter) || filter.operator !== "AND" || !Array.isArray(filter.conditions)) return null;
+  for (let i = 0; i < filter.conditions.length; i++) {
+    const ids = choice(filter.conditions[i]!);
+    if (!ids) continue;
+    const others = filter.conditions.filter((_, k) => k !== i);
+    if (others.some(namesFolder)) return null;
+    const rest: Filter = others.length === 0 ? {} : others.length === 1 ? others[0]! : { operator: "AND", conditions: others };
+    return { mailboxes: ids, rest };
+  }
+  return null;
+}
+
+/** The keywords a filter asks about, with or without them. */
+export function filterKeywords(filter: Filter, out: string[] = []): string[] {
+  if ("operator" in filter) for (const c of filter.conditions) filterKeywords(c, out);
+  else for (const k of [filter.hasKeyword, filter.notKeyword]) if (typeof k === "string") out.push(k);
+  return out;
+}
+
+/** True when only unread messages can match: `notKeyword $seen` alone or under AND. */
+export function wantsOnlyUnread(filter: Filter): boolean {
+  if ("operator" in filter) return filter.operator === "AND" && filter.conditions.some(wantsOnlyUnread);
+  return filter.notKeyword === "$seen";
 }
 
 // `Object.assign({}, ...parts)` clobbers earlier keys; that's wrong when two
