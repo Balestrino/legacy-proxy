@@ -8,8 +8,8 @@
 // The steady state — nothing changed — costs one LIST and zero SELECTs; the
 // full-account header scan happens exactly once per account lifetime.
 
-import type { ImapFlow } from "imapflow";
-import type { AccountRow, Store, EmailCacheUpsert } from "../../state/store.js";
+import type { FetchMessageObject, FetchQueryObject, ImapFlow } from "imapflow";
+import type { AccountRow, Store, EmailCacheUpsert, ThreadIndexRow } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { decodeEmailId, decodeMailboxId, encodeEmailId } from "../../mapping/ids.js";
 import { decodeEmailState, encodeEmailState } from "../../state/states.js";
@@ -88,6 +88,102 @@ function sameStatus(live: LiveMailboxStatus, then: LiveMailboxStatus | undefined
   return then !== undefined && live.uidValidity === then.uidValidity && live.uidNext === then.uidNext && live.messages === then.messages;
 }
 
+// What a scan asks about each message. On Gmail its id of the message comes
+// with the same FETCH (see emailGet).
+function scanQuery(account: AccountRow): FetchQueryObject {
+  return {
+    uid: true, envelope: true, internalDate: true, headers: THREAD_HEADER_FIELDS,
+    ...(account.kind === "gmail" ? { emailId: true } : {}),
+  } as FetchQueryObject;
+}
+
+// The minimal cache row of a message from a scan FETCH. Null for an answer
+// that is not ours: a FLAGS-only FETCH pushed mid-command has no envelope.
+function scanRow(
+  msg: FetchMessageObject,
+  account: AccountRow,
+  mailboxId: number,
+  uidvalidity: number,
+): EmailCacheUpsert | null {
+  if (msg.uid == null || !msg.envelope) return null;
+  const hb = typeof msg.headers === "string" || Buffer.isBuffer(msg.headers) ? msg.headers : "";
+  const headers = parseHeaderBlock(hb);
+  const env = msg.envelope as { messageId?: string } | undefined;
+  const tid =
+    computeThreadIdFromHeaders(headers, env?.messageId ?? null) ??
+    encodeEmailId({ accountIdx: account.id, mailboxIdx: mailboxId, uidvalidity, uid: msg.uid });
+  return {
+    accountId: account.id,
+    mailboxId,
+    uidvalidity,
+    uid: msg.uid,
+    threadId: tid,
+    internaldate: msg.internalDate ? new Date(msg.internalDate).getTime() : 0,
+    gmMsgid: account.kind === "gmail" && msg.emailId ? String(msg.emailId) : null,
+  };
+}
+
+/**
+ * Every UID of the folder selected on `client`, oldest first, from the cache:
+ * what `UID SEARCH ALL` would answer, without asking for all of it. An Inbox
+ * of 52,000 messages took Gmail about a second to list, on every page loaded
+ * after new mail (measured 2026-12-01).
+ *
+ * The cache holds a row for every message as of the folder's last scan. What
+ * arrived since is read with one FETCH from the scan's UIDNEXT on; a folder
+ * selected just now says its UIDNEXT, so when that has not moved nothing is
+ * sent at all. With the arrivals added, the rows are the folder exactly when
+ * their number is the folder's message count: fewer messages than rows means
+ * something was expunged, and then, as for a folder never scanned or with a
+ * new UIDVALIDITY, the answer is null and the caller searches (the regular
+ * scan drops the rows of what is gone).
+ *
+ * The connection must know the folder as it is now: selected by this call
+ * (`justSelected`), or brought up to date by a NOOP since.
+ */
+export async function scannedFolderUids(
+  client: ImapFlow,
+  account: AccountRow,
+  mailboxId: number,
+  store: Store,
+  justSelected: boolean,
+): Promise<number[] | null> {
+  const open = () => (client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null);
+  const mb = open();
+  const scan = store.getMailboxScan(account.id, mailboxId);
+  if (!mb || !scan) return null;
+  const uidvalidity = Number((mb as { uidValidity?: number | bigint }).uidValidity ?? 0);
+  if (uidvalidity !== scan.uidvalidity) return null;
+  const selectedNext = Number((mb as { uidNext?: number | bigint }).uidNext ?? 0);
+
+  let uidnext = scan.uidnext;
+  // A connection that had the folder open learns of arrivals only as a count.
+  const mayHaveArrivals = justSelected ? selectedNext !== scan.uidnext : true;
+  if (mayHaveArrivals && Number(mb.exists ?? 0) > 0) {
+    const rows: EmailCacheUpsert[] = [];
+    for await (const msg of client.fetch(`${scan.uidnext}:*`, scanQuery(account), { uid: true })) {
+      // `${x}:*` returns the highest-UID message even when x exceeds it.
+      if (msg.uid == null || msg.uid < scan.uidnext) continue;
+      const row = scanRow(msg, account, mailboxId, uidvalidity);
+      if (row) rows.push(row);
+    }
+    store.upsertEmailCacheRows(rows);
+    for (const row of rows) uidnext = Math.max(uidnext, row.uid + 1);
+  }
+
+  // The count as the connection has it after the FETCH.
+  const exists = Number(open()?.exists ?? 0);
+  const uids = store.getEmailCacheUids(account.id, mailboxId);
+  if (uids.length !== exists) return null;
+  if (justSelected) uidnext = Math.max(uidnext, selectedNext);
+  if (uidnext !== scan.uidnext || exists !== scan.messages) {
+    store.putMailboxScan({
+      account_id: account.id, mailbox_id: mailboxId, uidvalidity, uidnext, messages: exists, scanned_at: Date.now(),
+    });
+  }
+  return uids.sort((a, b) => a - b);
+}
+
 // Bring the email_cache rows for one folder up to date with the live mailbox.
 // Assumes the mailbox is already SELECTed on `client`.
 async function syncMailboxScan(
@@ -106,9 +202,6 @@ async function syncMailboxScan(
   if (scan && scan.uidvalidity === uidvalidity && scan.uidnext === uidNext && scan.messages === exists) {
     return; // nothing arrived, nothing expunged
   }
-  // Gmail's id of each new message comes with the same FETCH (see emailGet).
-  const gmail = account.kind === "gmail";
-  const gmailId = gmail ? { emailId: true as const } : {};
 
   let startUid = 1;
   if (scan && scan.uidvalidity === uidvalidity) {
@@ -122,28 +215,13 @@ async function syncMailboxScan(
     const upserts: EmailCacheUpsert[] = [];
     for await (const msg of client.fetch(
       `${startUid}:*`,
-      { uid: true, envelope: true, internalDate: true, headers: THREAD_HEADER_FIELDS, ...gmailId },
+      scanQuery(account),
       { uid: true },
     )) {
-      // `${x}:*` returns the highest-UID message even when x exceeds it. A
-      // FLAGS-only FETCH pushed mid-command has no envelope: not ours.
-      if (msg.uid == null || msg.uid < startUid || !msg.envelope) continue;
-      const hb =
-        typeof msg.headers === "string" || Buffer.isBuffer(msg.headers) ? msg.headers : "";
-      const headers = parseHeaderBlock(hb);
-      const env = msg.envelope as { messageId?: string } | undefined;
-      const tid =
-        computeThreadIdFromHeaders(headers, env?.messageId ?? null) ??
-        encodeEmailId({ accountIdx: account.id, mailboxIdx: mailboxId, uidvalidity, uid: msg.uid });
-      upserts.push({
-        accountId: account.id,
-        mailboxId,
-        uidvalidity,
-        uid: msg.uid,
-        threadId: tid,
-        internaldate: msg.internalDate ? new Date(msg.internalDate).getTime() : 0,
-        gmMsgid: gmail && msg.emailId ? String(msg.emailId) : null,
-      });
+      // `${x}:*` returns the highest-UID message even when x exceeds it.
+      if (msg.uid == null || msg.uid < startUid) continue;
+      const row = scanRow(msg, account, mailboxId, uidvalidity);
+      if (row) upserts.push(row);
     }
     store.upsertEmailCacheRows(upserts);
   }
@@ -165,25 +243,10 @@ async function syncMailboxScan(
       for await (const msg of fetchByUid(
         client,
         gaps,
-        { uid: true, envelope: true, internalDate: true, headers: THREAD_HEADER_FIELDS, ...gmailId },
+        scanQuery(account),
       )) {
-        if (msg.uid == null || !msg.envelope) continue;
-        const hb =
-          typeof msg.headers === "string" || Buffer.isBuffer(msg.headers) ? msg.headers : "";
-        const headers = parseHeaderBlock(hb);
-        const env = msg.envelope as { messageId?: string } | undefined;
-        const tid =
-          computeThreadIdFromHeaders(headers, env?.messageId ?? null) ??
-          encodeEmailId({ accountIdx: account.id, mailboxIdx: mailboxId, uidvalidity, uid: msg.uid });
-        upserts.push({
-          accountId: account.id,
-          mailboxId,
-          uidvalidity,
-          uid: msg.uid,
-          threadId: tid,
-          internaldate: msg.internalDate ? new Date(msg.internalDate).getTime() : 0,
-          gmMsgid: gmail && msg.emailId ? String(msg.emailId) : null,
-        });
+        const row = scanRow(msg, account, mailboxId, uidvalidity);
+        if (row) upserts.push(row);
       }
       store.upsertEmailCacheRows(upserts);
     }
@@ -524,10 +587,84 @@ export async function threadGet(
   };
 }
 
+// The folder the webmail is showing, per account: the one it last listed as
+// a page or last opened a message in (see noteFolderInUse).
+const folderInUse = new Map<number, number>();
+
+/**
+ * Record the folder a client is working in: the folder of the page it just
+ * listed, or of the message it just opened. Thread/get carries no folder, and
+ * on Gmail it has to choose one copy of each message (see readThreadMembers).
+ */
+export function noteFolderInUse(accountId: number, mailboxIdx: number): void {
+  folderInUse.set(accountId, mailboxIdx);
+}
+
+// Which copy of a Gmail message stands for it in a conversation, when the
+// message is in no folder the client is using: the folder a person would look
+// for it in first. A label of the user's comes before Gmail's own views.
+const COPY_ORDER: (string | null)[] = ["inbox", "sent", "drafts", null, "archive", "important", "flagged", "all", "junk", "trash"];
+
+function copyRank(ctx: ThreadCtx): (mailboxIdx: number) => number {
+  const rows = ctx.store.prep(`SELECT id, role FROM mailbox WHERE account_id = ?`).all(ctx.account.id) as { id: number; role: string | null }[];
+  const inUse = folderInUse.get(ctx.account.id);
+  const rank = new Map(rows.map((r) => {
+    const i = COPY_ORDER.indexOf(r.role);
+    return [r.id, i < 0 ? COPY_ORDER.indexOf(null) : i] as const;
+  }));
+  return (mailboxIdx) => (mailboxIdx === inUse ? -1 : rank.get(mailboxIdx) ?? COPY_ORDER.length);
+}
+
+/**
+ * The emails of each thread, oldest first.
+ *
+ * Gmail files one message under several labels and over IMAP each label is a
+ * folder, so the cache has a row per folder for it and a conversation listed
+ * every message once per folder: three times for one in Inbox, All Mail and
+ * Important. Rows with the same X-GM-MSGID are one message (see emailGet);
+ * one of them is listed.
+ *
+ * Which one matters to the webmail. Bulwark opens a conversation with a
+ * Thread/get that names no folder and then looks for the message that was
+ * clicked among the thread's emails by id; when it is not there it shows that
+ * message alone. Moving a conversation likewise takes the thread's emails that
+ * are in the folder it is moved from. So the copy listed is the one in the
+ * folder the client is using, and otherwise the one in the folder that comes
+ * first in COPY_ORDER. A client with two folders of one Gmail account open at
+ * once (two tabs) can be answered for the other folder; a conversation then
+ * opens on the clicked message alone.
+ *
+ * Rows without the id yet (see imap/gmailIds.ts) are all listed, as before.
+ * Other servers: every row is its own message.
+ */
 function readThreadMembers(ctx: ThreadCtx, ids: string[]): Map<string, string[]> {
   const members = new Map<string, string[]>();
+  if (ctx.account.kind !== "gmail") {
+    for (const row of ctx.store.iterateThreadMembers(ctx.account.id, ids)) {
+      addThreadMember(members, ctx.account.id, row);
+    }
+    return members;
+  }
+  let rank: ((mailboxIdx: number) => number) | null = null;
+  const threads = new Map<string, ThreadIndexRow[]>();
+  const listedAt = new Map<string, number>();
   for (const row of ctx.store.iterateThreadMembers(ctx.account.id, ids)) {
-    addThreadMember(members, ctx.account.id, row);
+    let list = threads.get(row.thread_id);
+    if (!list) threads.set(row.thread_id, (list = []));
+    const key = row.gm_msgid ? `${row.thread_id}\n${row.gm_msgid}` : null;
+    const at = key === null ? undefined : listedAt.get(key);
+    if (key === null || at === undefined) {
+      if (key !== null) listedAt.set(key, list.length);
+      list.push(row);
+      continue;
+    }
+    const listed = list[at]!;
+    // Two rows of ONE folder are two messages, whatever their ids say.
+    if (listed.mailbox_id === row.mailbox_id) list.push(row);
+    else if ((rank ??= copyRank(ctx))(row.mailbox_id) < rank(listed.mailbox_id)) list[at] = row;
+  }
+  for (const list of threads.values()) {
+    for (const row of list) addThreadMember(members, ctx.account.id, row);
   }
   return members;
 }

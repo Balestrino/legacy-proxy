@@ -12,7 +12,7 @@ import { listMailboxes, liveMailboxStatus, recordMailboxUpdates, refreshMailboxC
 import { log } from "../../util/log.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { headersToEmailHeaders, projectHeaderProp } from "../../imap/headers.js";
-import { buildThreadIndex, folderThreadLookup, threadLookup } from "./threads.js";
+import { buildThreadIndex, folderThreadLookup, scannedFolderUids, threadLookup } from "./threads.js";
 import { keywordToFlag } from "../../mapping/flags.js";
 import { buildRfc822, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
 import { readBlob } from "../blobs.js";
@@ -297,6 +297,7 @@ async function cachedSearch(
   cacheKey: string,
   imapFilter: ReturnType<typeof compileFilter>,
   wasOpen: boolean,
+  wholeFolder?: (justSelected: boolean) => Promise<number[] | null>,
 ): Promise<number[]> {
   const emailState = store.getState(accountId, "email");
   const cached = searchCache.get(cacheKey);
@@ -304,8 +305,13 @@ async function cachedSearch(
     return cached.uids;
   }
   if (wasOpen) await client.noop();
-  const searchResult = await client.search(imapFilter, { uid: true });
-  const uids = Array.isArray(searchResult) ? (searchResult as number[]) : [];
+  // A filter that is the whole folder is answered from the scan's rows when
+  // they are the folder (see scannedFolderUids); otherwise the server searches.
+  let uids = wholeFolder ? await wholeFolder(!wasOpen) : null;
+  if (!uids) {
+    const searchResult = await client.search(imapFilter, { uid: true });
+    uids = Array.isArray(searchResult) ? (searchResult as number[]) : [];
+  }
   searchCache.set(cacheKey, {
     uids,
     modseq: openModseq(client),
@@ -708,7 +714,11 @@ async function emailQuerySingleMailboxFull(
     );
 
     const cacheKey = searchCacheKey(ctx.account.id, m.mailboxIdx, uidvalidity, filter);
-    const uids = await cachedSearch(ctx.client, ctx.store, ctx.account.id, cacheKey, imapFilter, wasOpen);
+    const wholeFolder = Object.keys(filter).length === 1 && "inMailbox" in filter;
+    const uids = await cachedSearch(
+      ctx.client, ctx.store, ctx.account.id, cacheKey, imapFilter, wasOpen,
+      wholeFolder ? (justSelected) => scannedFolderUids(ctx.client, ctx.account, m.mailboxIdx, ctx.store, justSelected) : undefined,
+    );
     let orderedUids: number[];
     // Fast path: a pure receivedAt sort (or no sort) is UID order in a single
     // mailbox — SEARCH already returned UIDs ascending, so no FETCH at all.
@@ -1059,6 +1069,34 @@ export function folderOfEmailQuery(args: { filter?: unknown } | undefined, accou
     row = store.prep(`SELECT name FROM mailbox WHERE account_id = ? AND special_use = ?`).get(account.id, "\\Drafts") as typeof row;
   }
   return row ? [row.name] : [];
+}
+
+/**
+ * The folder a client works in, as far as an Email/query or Email/get shows
+ * it: the folder of a page (a query on one folder that asks for the total, as
+ * a message list does; a recipient lookup in Sent does not), or the folder of
+ * the one message opened with its body. For Thread/get on Gmail, which has to
+ * choose a copy of each message without being told a folder (see threads.ts).
+ */
+export function folderInUseBy(method: "Email/query" | "Email/get", args: unknown, account: AccountRow): number | null {
+  const a = (args ?? {}) as Record<string, unknown>;
+  try {
+    if (method === "Email/query") {
+      const filter = a.filter;
+      if (a.calculateTotal !== true || !filter || typeof filter !== "object") return null;
+      const inMailbox = findInMailbox(filter as Filter);
+      if (!inMailbox) return null;
+      const m = decodeMailboxId(inMailbox);
+      return m.accountIdx === account.id ? m.mailboxIdx : null;
+    }
+    const ids = a.ids;
+    if (!Array.isArray(ids) || ids.length !== 1 || typeof ids[0] !== "string") return null;
+    if (a.fetchTextBodyValues !== true && a.fetchHTMLBodyValues !== true && a.fetchAllBodyValues !== true) return null;
+    const e = decodeEmailId(ids[0]);
+    return e.accountIdx === account.id ? e.mailboxIdx : null;
+  } catch {
+    return null;
+  }
 }
 
 // Bulwark asks for the drafts alongside each message page; on Gmail that

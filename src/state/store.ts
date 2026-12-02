@@ -1189,7 +1189,7 @@ export class Store {
     for (let i = 0; i < uniqueIds.length; i += Store.IN_CHUNK) {
       const chunk = uniqueIds.slice(i, i + Store.IN_CHUNK);
       yield* this.prep(
-        `SELECT mailbox_id, uidvalidity, uid, thread_id, internaldate
+        `SELECT mailbox_id, uidvalidity, uid, thread_id, internaldate, gm_msgid
          FROM email_cache WHERE account_id = ?
          AND thread_id IN (${chunk.map(() => "?").join(",")})
          ORDER BY internaldate ASC, uid ASC`,
@@ -1268,6 +1268,8 @@ export interface ThreadIndexRow {
   uid: number;
   thread_id: string;
   internaldate: number;
+  /** Gmail's id of the message, where the query selects it (iterateThreadMembers). */
+  gm_msgid?: string | null;
 }
 
 export interface MailboxScanRow {

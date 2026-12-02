@@ -11,6 +11,7 @@ import {
   mailboxSet,
 } from "../jmap/methods/mailbox.js";
 import {
+  folderInUseBy,
   folderOfEmailQuery,
   foldersOfEmailIds,
   emailGet,
@@ -42,7 +43,7 @@ import {
   contactCardQueryChanges,
   contactsAvailable,
 } from "../jmap/methods/contacts.js";
-import { threadGet, threadChanges } from "../jmap/methods/threads.js";
+import { noteFolderInUse, threadGet, threadChanges } from "../jmap/methods/threads.js";
 import { pushSubscriptionGet, pushSubscriptionSet } from "../jmap/methods/push.js";
 import { resolveProvider } from "../auth/providers.js";
 import { openAccountCredentials } from "../auth/credentials.js";
@@ -63,6 +64,15 @@ type Handler = (
   ctx: LegacyContext,
   rawArgs?: Readonly<Record<string, unknown>>,
 ) => Promise<unknown>;
+
+// Tell Thread/get which folder the client is in (Gmail: see readThreadMembers).
+// Before the call waits for a connection: the Thread/get of a click is on its
+// way at the same time as the Email/get of the message clicked.
+function noteFolder(method: "Email/query" | "Email/get", args: unknown, c: LegacyContext): void {
+  if (c.account.kind !== "gmail") return;
+  const mailboxIdx = folderInUseBy(method, args, c.account);
+  if (mailboxIdx !== null) noteFolderInUse(c.account.id, mailboxIdx);
+}
 
 function makeMethodTable(): Record<string, Handler> {
   return {
@@ -183,6 +193,7 @@ function makeMethodTable(): Record<string, Handler> {
     "Email/query": async (a, c) => {
       const background = c.account.kind === "gmail" && isTagCountQuery(a);
       fillGmailMessageIds(c);
+      noteFolder("Email/query", a, c);
       return c.pool.withConnection(c.account, background ? "background" : "interactive", (client) =>
         // Use the background connection throughout the count, including
         // the folder walk. A count must not acquire an interactive or bulk lease.
@@ -202,6 +213,7 @@ function makeMethodTable(): Record<string, Handler> {
         return emailGet(a as never, { account: c.account, client: undefined as never, store: c.store });
       }
       fillGmailMessageIds(c);
+      noteFolder("Email/get", a, c);
       return c.pool.withConnection(c.account, "interactive", (client) =>
         emailGet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
         true,
