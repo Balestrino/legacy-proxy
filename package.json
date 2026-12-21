@@ -1,6 +1,6 @@
 {
   "name": "legacy-proxy",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "license": "AGPL-3.0-only",
   "description": "IMAP/SMTP/ManageSieve to JMAP gateway. Speaks JMAP for Mail (RFC 8620 / 8621) on the front, IMAP4rev1 + Submission + ManageSieve on the back, so any JMAP client can talk to a legacy mailserver.",
@@ -25,31 +25,25 @@
     "gmail:disconnect": "node --env-file=.env --env-file-if-exists=.env.local dist/gmail/disconnect.js"
   },
   "dependencies": {
-    "@fastify/compress": "9.3.0",
-    "@fastify/cors": "11.4.0",
+    "@fastify/compress": "^9.1.0",
+    "@fastify/cors": "^10.0.1",
     "@fastify/websocket": "^11.0.1",
     "better-sqlite3": "^11.5.0",
-    "fastify": "5.12.8",
+    "fastify": "^5.1.0",
     "google-auth-library": "^11.0.2",
     "imapflow": "^1.7.8",
     "libqp": "^2.1.1",
-    "mailparser": "3.14.2",
-    "nodemailer": "10.3.1",
+    "mailparser": "^3.15.5",
+    "nodemailer": "^10.6.7",
     "pino": "^9.5.0"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",
     "@types/mailparser": "^3.4.5",
     "@types/node": "^22.9.0",
-    "@types/nodemailer": "^6.4.16",
+    "@types/nodemailer": "^8.0.2",
     "tsx": "^4.19.2",
     "typescript": "^5.6.3",
-    "vitest": "^2.1.4"
-  },
-  "overrides": {
-    "nodemailer": "10.3.1",
-    "linkify-it": "5.0.2",
-    "fast-uri": "3.1.9",
-    "ws": "8.23.0"
+    "vitest": "^5.1.2"
   }
 }

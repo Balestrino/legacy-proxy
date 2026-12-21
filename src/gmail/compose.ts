@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { simpleParser } from "mailparser";
-import { buildRfc822, type JmapEmailCreate, type BodyStructurePart } from "../mapping/buildMime.js";
+import { buildRfc822, isReservedHeader, type JmapEmailCreate, type BodyStructurePart } from "../mapping/buildMime.js";
 import { JmapError } from "../jmap/errors.js";
 import { SIDE_RESPONSES, type MethodTable } from "../jmap/router.js";
 import { GmailNotSent, type GmailApi } from "./api.js";
@@ -28,6 +28,33 @@ interface Draft {
   id: string;
   message: GmailMessage & { raw?: string };
 }
+/**
+ * Whether an onSuccessUpdateEmail patch asks only for what Gmail does to a
+ * sent draft by itself: file it in Sent, take it out of Drafts, drop $draft
+ * and mark it seen. Clients write that as a whole `mailboxIds` or as
+ * `mailboxIds/...` paths (RFC 8620 §5.3).
+ */
+export function isGmailSentFiling(patch: Record<string, unknown>): boolean {
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    !!v && typeof v === "object" && !Array.isArray(v);
+  for (const [key, value] of Object.entries(patch)) {
+    if (key === "keywords/$draft" && value === null) continue;
+    if (key === "keywords/$seen" && value === true) continue;
+    if (key === "mailboxIds/l_SENT" && value === true) continue;
+    if (key === "mailboxIds/l_DRAFT" && value === null) continue;
+    if (key === "keywords" && isObject(value)) {
+      if (value.$seen === true && Object.keys(value).length === 1) continue;
+      return false;
+    }
+    if (key === "mailboxIds" && isObject(value)) {
+      const entries = Object.entries(value);
+      if (value.l_SENT === true && entries.every(([k, v]) => (k === "l_SENT" || k === "all") && v === true)) continue;
+      return false;
+    }
+    return false;
+  }
+  return true;
+}
 /** Subset of Gmail users.settings.sendAs. */
 export interface SendAs {
   sendAsEmail?: string;
@@ -46,6 +73,57 @@ interface Identity {
   htmlSignature: string;
   mayDelete: false;
 }
+const identityState = (list: Identity[]): string =>
+  "identity-" + crypto.createHash("sha256").update(JSON.stringify(list)).digest("hex").slice(0, 16);
+/** A reply-to or bcc list by its addresses; null and an empty list are the same. */
+const addresses = (x: unknown): string =>
+  JSON.stringify(
+    Array.isArray(x)
+      ? x.map((e) => {
+          const a = e && typeof e === "object" ? (e as { email?: unknown }).email : undefined;
+          return typeof a === "string" ? a.trim().toLowerCase() : e;
+        })
+      : (x ?? []),
+  );
+/**
+ * The signatures of `identity` after an Identity/set patch. Everything else
+ * on a Gmail identity is managed in Gmail: a patch may only repeat it, as a
+ * client's address form sends the whole identity.
+ */
+function patchSignatures(
+  identity: Identity,
+  patch: Record<string, unknown>,
+): Pick<Identity, "textSignature" | "htmlSignature"> {
+  const next = { textSignature: identity.textSignature, htmlSignature: identity.htmlSignature };
+  const managed = () =>
+    new JmapError("forbidden", "Only signatures can be changed here; configure names and addresses in Gmail");
+  for (const [k, v] of Object.entries(patch))
+    switch (k) {
+      case "textSignature":
+      case "htmlSignature":
+        if (v != null && typeof v !== "string")
+          throw new JmapError("invalidProperties", `${k} must be a string`, { properties: [k] });
+        next[k] = (v as string | null) ?? "";
+        break;
+      case "name":
+        if (v !== identity.name) throw managed();
+        break;
+      case "replyTo":
+      case "bcc":
+        if (addresses(v) !== addresses(identity[k])) throw managed();
+        break;
+      case "email":
+        if (typeof v !== "string" || v.trim().toLowerCase() !== identity.email)
+          throw new JmapError("invalidProperties", "email is immutable", { properties: [k] });
+        break;
+      case "id":
+      case "mayDelete":
+        break;
+      default:
+        throw new JmapError("invalidProperties", `unknown property: ${k}`, { properties: [k] });
+    }
+  return next;
+}
 interface ComposeContext {
   email: string;
   accountId: string;
@@ -62,6 +140,29 @@ interface ComposeContext {
   /** Absent when GMAIL_SCHEDULE_ENABLED is off: HOLDFOR/HOLDUNTIL are rejected. */
   schedule?: { maxDelayedSend: number; lateTolerance: number };
 }
+// The reply and forward prefixes Bulwark strips when it builds a subject, in
+// every language it writes (webmail lib/subject-prefix.ts), with Outlook's
+// counter ("Re[2]:") and the full-width colon of CJK clients ("回复：").
+const SUBJECT_PREFIX_TOKENS = [
+  "Re", "AW", "Antw", "Sv", "Yn", "Yanit", "Odp", "Ответ", "Resp", "Vá", "回复", "回覆", "답장",
+  "Fwd", "Fw", "WG", "Tr", "Vs", "Enc", "Rv", "Rvf", "Inol", "PD", "PR", "İlt", "Ilt", "Пересл", "Пер",
+  "转发", "轉寄", "전달",
+];
+const SUBJECT_PREFIX = new RegExp(
+  `^\\s*(?:${[...SUBJECT_PREFIX_TOKENS].sort((a, b) => b.length - a.length).join("|")})(?:\\[\\d+\\]|\\*\\d*)?\\s*[:\\uFF1A]\\s*`,
+  "i",
+);
+
+function withoutSubjectPrefixes(value: string): string {
+  let rest = value;
+  for (let i = 0; i < 20; i++) {
+    const next = rest.replace(SUBJECT_PREFIX, "");
+    if (next === rest) break;
+    rest = next;
+  }
+  return rest.trim();
+}
+
 /** Native Gmail drafts preserve Bcc and make an ambiguous send non-replayable. */
 export class GmailCompose {
   constructor(private c: ComposeContext) {}
@@ -77,7 +178,7 @@ export class GmailCompose {
       mayDelete: false,
     };
   }
-  /** Primary address plus verified aliases. Signatures stay client-side by design; Google signatures are never imported. */
+  /** Primary address plus verified aliases, as Gmail has them. Google signatures are never imported; see {@link listed}. */
   async identities(fresh = false): Promise<Identity[]> {
     const primary = this.primary();
     if (!this.c.sendAs) return [primary];
@@ -118,6 +219,17 @@ export class GmailCompose {
       });
     }
     return result;
+  }
+  /**
+   * The identities Identity/get lists: Gmail's, with the signatures saved
+   * through Identity/set. Settings outages degrade to the primary address so
+   * composing keeps working; sending re-validates anyway.
+   */
+  private async listed(): Promise<Identity[]> {
+    const list = await this.identities().catch(() => [this.primary()]);
+    // Read after the await: nothing yields between this and the writes of Identity/set.
+    const saved = this.c.store.signatures(this.c.email);
+    return list.map((i) => ({ ...i, ...saved.get(i.id) }));
   }
   /** Lower-case addresses allowed in From. Falls back to the primary address if Gmail settings are unreachable. */
   private async senders(): Promise<Set<string>> {
@@ -173,10 +285,9 @@ export class GmailCompose {
     )
       fail("invalidProperties", "New mail must be a draft");
     const keywords = obj(input.keywords ?? { $draft: true });
-    if (
-      keywords.$draft !== true ||
-      Object.entries(keywords).some(([k, v]) => v !== true || !["$draft", "$seen"].includes(k))
-    )
+    // A draft opened in a client brings its tags along ($label:..., $flagged).
+    // Gmail's new draft carries none of them: they are dropped, as on import.
+    if (keywords.$draft !== true || Object.values(keywords).some((v) => v !== true))
       fail("invalidProperties", "Unsupported draft keywords");
   }
   /** Gmail labels for an Email/import that files mail somewhere other than Drafts.
@@ -261,10 +372,24 @@ export class GmailCompose {
       "htmlBody",
       "attachments",
       "bodyStructure",
-      "header:Disposition-Notification-To:asText",
     ]);
-    for (const k of Object.keys(input))
-      if (!permitted.has(k)) fail("invalidProperties", "Unsupported draft property");
+    // header:<Name>:asText[:all] (RFC 8621 §4.1.3) for headers the proxy
+    // doesn't write itself, such as User-Agent and Autocrypt.
+    const extraHeaders: { name: string; value: string }[] = [];
+    const seenHeaders = new Set<string>();
+    for (const k of Object.keys(input)) {
+      if (permitted.has(k)) continue;
+      const [, name, all] = /^header:([!-9;-~]+):asText(:all)?$/.exec(k) ?? [];
+      if (!name || isReservedHeader(name) || seenHeaders.has(name.toLowerCase()))
+        return fail("invalidProperties", "Unsupported draft property");
+      seenHeaders.add(name.toLowerCase());
+      const value = input[k];
+      if (value == null) continue;
+      if (all && (!Array.isArray(value) || value.length > 100)) fail("invalidProperties", "Invalid header value");
+      const receipt = name.toLowerCase() === "disposition-notification-to";
+      for (const v of all ? (value as unknown[]) : [value])
+        extraHeaders.push({ name, value: receipt ? address(v) : line(v) });
+    }
     for (const key of ["from", "sender", "to", "cc", "bcc", "replyTo"])
       if (input[key] != null) {
         if (!Array.isArray(input[key]) || (input[key] as unknown[]).length > 500)
@@ -299,8 +424,7 @@ export class GmailCompose {
     for (const v of Object.values(values))
       if (typeof obj(v).value !== "string") fail("invalidProperties", "Invalid body value");
     const create = { ...input } as JmapEmailCreate;
-    const receipt = input["header:Disposition-Notification-To:asText"];
-    if (receipt != null) create.headers = [{ name: "Disposition-Notification-To", value: address(receipt) }];
+    if (extraHeaders.length) create.headers = extraHeaders;
     const list = (value: unknown): BodyStructurePart[] => {
       if (value == null) return [];
       if (!Array.isArray(value)) fail("invalidProperties", "Invalid body parts");
@@ -351,6 +475,8 @@ export class GmailCompose {
               "Attachment is unavailable; reattach the file. The previous draft is retained.",
             );
           }
+          // A part of the draft this one replaces: that draft is deleted next.
+          if (!p.blobId.startsWith("gu_")) this.c.store.keepPart(this.c.email, p.blobId, data!.body, data!.type);
           blobs.set(p.blobId, { body: data!.body, ctype: data!.type });
         }
         total += blobs.get(p.blobId)!.body.length;
@@ -390,7 +516,9 @@ export class GmailCompose {
         );
         const header = (name: string) =>
           original.payload?.headers?.find((h) => h.name?.toLowerCase() === name)?.value ?? "";
-        const subject = (value: string) => value.replace(/^(?:re:\s*)+/i, "").trim();
+        // A reply to "Fwd: X" or to Outlook's "AW: X" / "WG: X" is "Re: X" in most
+        // clients, and "Sv: X" or "Ответ: X" from Bulwark in Swedish or Russian.
+        const subject = withoutSubjectPrefixes;
         if (
           header("message-id").replace(/^<|>$/g, "") === parent &&
           subject(header("subject")) === subject(String(input?.subject ?? ""))
@@ -417,6 +545,9 @@ export class GmailCompose {
     const tokens = new Set<string>();
     do {
       const page = await this.c.api.get<{ drafts?: Draft[]; nextPageToken?: string }>("drafts", 5, {
+        // A draft another tool moved to Trash is still a draft; without this,
+        // sending or deleting it fails with "Draft not found".
+        includeSpamTrash: "true",
         maxResults: "500",
         ...(pageToken ? { pageToken } : {}),
       });
@@ -732,12 +863,7 @@ export class GmailCompose {
       fail("invalidProperties", "Gmail already files sent drafts; destruction is unsupported");
     const patches = obj(a.onSuccessUpdateEmail ?? {});
     for (const patch of Object.values(patches)) {
-      const p = obj(patch);
-      if (
-        Object.keys(p).some((k) => !["mailboxIds", "keywords/$draft"].includes(k)) ||
-        p["keywords/$draft"] !== null ||
-        JSON.stringify(obj(p.mailboxIds)) !== JSON.stringify({ l_SENT: true })
-      )
+      if (!isGmailSentFiling(obj(patch)))
         fail("invalidProperties", "Only Gmail native Sent filing is supported");
     }
     const oldState = String(this.c.store.revision(this.c.email));
@@ -868,22 +994,75 @@ export class GmailCompose {
       "Email/import": (a) => this.c.exclusive(() => this.importEmails(a)),
       "Identity/get": async (a) => {
         await this.check(a);
-        // Settings outages degrade to the primary address so composing keeps working; sending re-validates anyway.
-        const list = await this.identities().catch(() => [this.primary()]);
+        const list = await this.listed();
         const ids = a.ids as string[] | null | undefined;
         if (ids != null && (!Array.isArray(ids) || ids.length > 100)) fail("invalidArguments", "Invalid ids");
-        const state =
-          "identity-" + crypto.createHash("sha256").update(JSON.stringify(list)).digest("hex").slice(0, 16);
         return {
           accountId: this.c.accountId,
-          state,
+          state: identityState(list),
           list: ids ? list.filter((i) => ids.includes(i.id)) : list,
           notFound: (ids ?? []).filter((id) => !list.some((i) => i.id === id)),
         };
       },
+      // The state is a hash of the list, with no history behind it: from the
+      // current state the answer is "nothing changed", from any other one the
+      // client has to fetch the list again.
+      "Identity/changes": async (a) => {
+        await this.check(a);
+        if (typeof a.sinceState !== "string") fail("invalidArguments", "Invalid sinceState");
+        const state = identityState(await this.listed());
+        if (a.sinceState !== state) fail("cannotCalculateChanges", "Fetch the identities again with Identity/get");
+        return {
+          accountId: this.c.accountId,
+          oldState: state,
+          newState: state,
+          hasMoreChanges: false,
+          created: [],
+          updated: [],
+          destroyed: [],
+        };
+      },
+      // Signatures are kept here; addresses, names and reply-to are configured in Gmail.
       "Identity/set": async (a) => {
         await this.check(a);
-        throw new JmapError("forbidden", "Configure identities in Gmail");
+        const list = await this.listed();
+        const oldState = identityState(list);
+        if (a.ifInState != null && a.ifInState !== oldState) fail("stateMismatch", "Identity state changed");
+        const inGmail = { type: "forbidden", description: "Configure identities in Gmail" };
+        const notCreated: Record<string, unknown> = Object.create(null),
+          notDestroyed: Record<string, unknown> = Object.create(null),
+          notUpdated: Record<string, unknown> = Object.create(null),
+          updated: Record<string, null> = Object.create(null);
+        for (const key of Object.keys(a.create == null ? {} : obj(a.create))) notCreated[key] = inGmail;
+        if (a.destroy != null && !Array.isArray(a.destroy)) fail("invalidArguments", "Invalid destroy");
+        for (const id of (a.destroy as unknown[] | null | undefined) ?? []) notDestroyed[String(id)] = inGmail;
+        const changed = new Map<string, Pick<Identity, "textSignature" | "htmlSignature">>();
+        for (const [id, patch] of Object.entries(a.update == null ? {} : obj(a.update))) {
+          const identity = list.find((i) => i.id === id);
+          if (!identity) {
+            notUpdated[id] = { type: "notFound" };
+            continue;
+          }
+          try {
+            const next = patchSignatures(identity, obj(patch));
+            this.c.store.saveSignature(this.c.email, id, next.textSignature, next.htmlSignature);
+            changed.set(id, next);
+            updated[id] = null;
+          } catch (e) {
+            notUpdated[id] = e instanceof JmapError ? e.toMethodError() : { type: "invalidProperties" };
+          }
+        }
+        return {
+          accountId: this.c.accountId,
+          oldState,
+          newState: identityState(list.map((i) => ({ ...i, ...changed.get(i.id) }))),
+          created: null,
+          notCreated: Object.keys(notCreated).length ? notCreated : null,
+          updated: Object.keys(updated).length ? updated : null,
+          notUpdated: Object.keys(notUpdated).length ? notUpdated : null,
+          destroyed: null,
+          notDestroyed: Object.keys(notDestroyed).length ? notDestroyed : null,
+        };
       },
       "EmailSubmission/set": (a) => this.c.exclusive(() => this.submit(a)),
       "EmailSubmission/get": async (a) => {

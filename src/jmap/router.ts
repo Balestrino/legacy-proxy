@@ -2,6 +2,7 @@ import { log } from "../util/log.js";
 import { JmapError, invalidArguments, unknownMethod } from "./errors.js";
 import { harvestCreatedIds, resolveArgs, type CreatedIds } from "./refs.js";
 import { isTagCountQuery } from "../imap/search.js";
+import { describeArgs, describeTrace, newTrace, runTraced } from "./trace.js";
 
 export type MethodCall = [string, Record<string, unknown>, string];
 
@@ -131,6 +132,11 @@ const METHOD_CAPABILITY: Record<string, string> = {
   "VacationResponse/get": "urn:ietf:params:jmap:vacationresponse",
   "VacationResponse/set": "urn:ietf:params:jmap:vacationresponse",
   "VacationResponse/changes": "urn:ietf:params:jmap:vacationresponse",
+  "SieveScript/get": "urn:ietf:params:jmap:sieve",
+  "SieveScript/query": "urn:ietf:params:jmap:sieve",
+  "SieveScript/changes": "urn:ietf:params:jmap:sieve",
+  "SieveScript/set": "urn:ietf:params:jmap:sieve",
+  "SieveScript/validate": "urn:ietf:params:jmap:sieve",
   "PushSubscription/get": "urn:ietf:params:jmap:core",
   "PushSubscription/set": "urn:ietf:params:jmap:core",
 };
@@ -167,12 +173,24 @@ const PARALLEL_SAFE_METHODS = new Set([
   "EmailSubmission/changes",
   "VacationResponse/get",
   "VacationResponse/changes",
+  "SieveScript/get",
+  "SieveScript/query",
+  "SieveScript/changes",
+  "SieveScript/validate",
   "AddressBook/get",
   "AddressBook/changes",
   "ContactCard/get",
   "ContactCard/query",
   "ContactCard/changes",
   "ContactCard/queryChanges",
+  "Calendar/get",
+  "CalendarEvent/get",
+  "CalendarEvent/query",
+  "CalendarEvent/changes",
+  "CalendarEvent/parse",
+  "CalendarEventNotification/query",
+  "CalendarEventNotification/get",
+  "ParticipantIdentity/get",
   "PushSubscription/get",
 ]);
 
@@ -223,9 +241,16 @@ async function runCall(
 ): Promise<CallOutcome> {
   const [name, rawArgs, callId] = call;
   const t0 = Date.now();
+  const trace = newTrace();
+  let shape: Record<string, unknown> | undefined;
   try {
     if (process.env.PILOT_MODE === "1" && name === "PushSubscription/set") throw new JmapError("forbidden", "External push is disabled during the private pilot");
     const args = resolveArgs(rawArgs, prior, createdIds) as Record<string, unknown>;
+    // RFC 8620 §5.1: an id asked for more than once comes back once, in
+    // "list" or in "notFound". A result reference such as /list/*/threadId
+    // repeats an id as a matter of course.
+    if (name.endsWith("/get") && Array.isArray(args.ids)) args.ids = [...new Set(args.ids)];
+    shape = describeArgs(args);
     const handler = Object.hasOwn(ctx.methods, name) ? ctx.methods[name] : undefined;
     if (!handler) throw unknownMethod(name);
     const requiredCap = METHOD_CAPABILITY[name];
@@ -236,9 +261,14 @@ async function runCall(
       throw unknownMethod(name);
     }
     checkObjectLimits(name, args, ctx);
-    const result = await handler(args, rawArgs);
+    const result = await runTraced(trace, () => handler(args, rawArgs));
     const ms = Date.now() - t0;
-    if (ms >= 250) log.info({ method: name, callId, ms }, "jmap method slow");
+    // What was asked and where the time went, so a slow call names its cause.
+    if (ms >= 250)
+      log.info(
+        { method: name, callId, ms, args: shape, upstream: describeTrace(trace) },
+        "jmap method slow",
+      );
 
     // RFC 8621 §7.3: EmailSubmission/set's `onSuccessUpdateEmail` /
     // `onSuccessDestroyEmail` produce an implicit Email/set response alongside

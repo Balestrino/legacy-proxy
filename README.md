@@ -1,8 +1,9 @@
 # legacy-proxy
 
-> Pre-1.0. The wire shapes, storage formats, and config keys can change without
-> notice. There is no third-party security audit. Run it for development,
-> testing, and self-hosted experiments.
+> Stable since 1.0.0. Changes to settings or stored data come with upgrade
+> notes in the [release notes](https://github.com/bulwarkmail/legacy-proxy/releases);
+> read them before you pull a new image. There is no third-party security
+> audit.
 
 ## About
 
@@ -57,12 +58,17 @@ JMAP method coverage:
 | Email             | `get`, `query`, `queryChanges`, `changes`, `set`, `copy`, `import`, `parse` |
 | SearchSnippet     | `get` (returns null snippets; IMAP exposes no match offsets)         |
 | Thread            | `get`, `changes` (persistent header index in SQLite, updated incrementally per folder) |
-| Identity          | `get`, `set`, `changes`                                              |
+| Identity          | `get`, `set`, `changes` (the login's identity plus up to 100 added for aliases; the mail server decides at sending whether the login may use an address) |
 | EmailSubmission   | `get`, `query`, `changes`, `set` (with `onSuccessUpdateEmail` / `onSuccessDestroyEmail`) |
 | VacationResponse  | `get`, `set`, `changes` (full body + dates round-tripped through Sieve)  |
+| SieveScript       | `get`, `query`, `changes`, `set` (with `onSuccessActivateScript` / `onSuccessDeactivateScript`), `validate` (RFC 9661 over ManageSieve; bodies served by the download route) |
 | PushSubscription  | `get`, `set` (verification handshake, relay forwarding, expiry caps) |
 | AddressBook       | `get`, `changes`, `set` (extended MKCOL / PROPPATCH / DELETE via CardDAV) |
 | ContactCard       | `get`, `query`, `queryChanges`, `changes`, `set` (PUT / DELETE via CardDAV) |
+| Calendar          | `get`, `set` (MKCALENDAR / PROPPATCH / DELETE via CalDAV; no sharing) |
+| CalendarEvent     | `get`, `query` (`inCalendar(s)`, `after` / `before`, `uid`, text filters, nested `AND` / `OR`), `changes` (sync-collection), `set` (PUT / DELETE via CalDAV), `parse` (uploads and mail parts) |
+| ParticipantIdentity | `get`, `set` (the login's address plus the calendar server's `calendar-user-address-set`) |
+| CalendarEventNotification | `query`, `get` (always empty: CalDAV has no notification inbox) |
 | Quota             | `get` (stub returning empty list, so probing clients don't error)    |
 
 Capabilities advertised on the Session resource:
@@ -72,20 +78,27 @@ Capabilities advertised on the Session resource:
 - `urn:ietf:params:jmap:submission`
 - `urn:ietf:params:jmap:vacationresponse`
 - `urn:ietf:params:jmap:contacts` (only when the active provider has CardDAV)
+- `urn:ietf:params:jmap:calendars` (only when the active provider has CalDAV)
+- `urn:ietf:params:jmap:sieve` (only when the active provider has ManageSieve and its server has answered: extensions and limits come from its greeting, read without logging in, kept for an hour, and retried in the background with a growing delay while the server is down)
 - `urn:bulwark:params:jmap:sieve` (vendor capability used by the vacation handler)
 
 Transport:
 
 - `POST /jmap`, `GET /jmap/session`, `/.well-known/jmap` redirect.
-- `GET /jmap/download/{accountId}/{blobId}/{type}/{name}` for both
-  IMAP-backed message blobs and previously-uploaded blobs.
+- `GET /jmap/download/{accountId}/{blobId}/{type}/{name}` for IMAP-backed
+  message blobs, previously-uploaded blobs and Sieve scripts (read live with
+  GETSCRIPT; a script's blobId stands for one body, and is not found once the
+  script has another).
 - `POST /jmap/upload/{accountId}` with a 24h retention sweep.
 - `GET /jmap/eventsource` (RFC 8620 §7.3). Real `state` events on every counter
   bump, with `types`, `closeafter`, and `ping` query params.
 - `PushSubscription/set` runs a one-shot `PushVerification` POST against the
   subscriber URL; once verified, every state change is forwarded as a
   `StateChange` POST. 404 / 410 responses retire the subscription; 8
-  consecutive non-2xx responses also retire it.
+  consecutive non-2xx responses also retire it. A 429 or 503 doesn't count:
+  the subscription waits for the relay's `Retry-After` (or 5 s, doubling up
+  to 10 minutes) and then gets one `StateChange` for everything that changed
+  meanwhile.
 - A push URL must be `https` and its host must resolve to public addresses
   only. This is checked when the subscription is created and again for every
   POST: the host is resolved once and the POST goes to the address that was
@@ -110,12 +123,54 @@ Transport:
   use `closeafter=state`) don't log in again each time. New arrivals bump
   `EmailDelivery` (and `Email`, `Mailbox`); other-device flag changes bump
   `Email`; expunges bump `Email` and `Mailbox`.
+  IDLE only watches INBOX, so unread and total counts of other folders
+  follow changes made on another device within 30 seconds, when the cached
+  folder list expires.
 
 Backends:
 
-- IMAP via [imapflow](https://github.com/postalsys/imapflow), one connection
-  per account in a request-path pool (separate from the IDLE socket).
-- ManageSieve (RFC 5804) for the vacation autoresponder.
+- IMAP via [imapflow](https://github.com/postalsys/imapflow), through a
+  request-path pool of up to three interactive and two bulk connections per
+  account (separate from the IDLE socket). A free connection is logged out
+  after 5 minutes without use.
+- ManageSieve (RFC 5804) for SieveScript (RFC 9661) and the vacation
+  autoresponder. ManageSieve runs one active script per user. Where the
+  server offers the `include` extension (RFC 6609), switching the responder
+  on stops no filter: the proxy makes a small script of its own the active
+  one, `main` (`main-1`, … while another script holds that name), which
+  holds no rule and includes the script that was active and, while the
+  responder is on, the responder's with
+  `include :personal :optional "vacation";`. Switching the responder on or
+  off adds or removes that one line. SieveScript/get does not list `main` and
+  shows as active the script it includes, which
+  `onSuccessActivateScript` and `onSuccessDeactivateScript` change there;
+  the responder's script is then never the active one, and activating it
+  switches the responder on without deactivating anything. An account whose
+  responder's script holds the active slot, as an earlier proxy left it, gets
+  `main` at the next write, with the script the responder had taken the slot
+  from running again.
+- A client may include the responder's script from its own active script
+  instead, under a test to answer some senders only. The proxy then leaves
+  its own include out, since two vacation actions for one message fail the
+  whole script (RFC 5230 §4.7), and puts it back when that script stops
+  including it. VacationResponse `isEnabled` is true when the responder's
+  script carries the action and either of the two includes it. Only an
+  include written in the active script itself is seen, not one in a script
+  that it includes.
+- On a server that does not announce `include`, one script runs at a time:
+  switching the responder on makes its script the active one, and the
+  filters do not run until it is switched off, which makes their script
+  active again. The session lists the server's extensions under
+  `sieveExtensions`; `include` missing there means this applies.
+- The responder's script is called `vacation`, as on Stalwart up to 1.1:
+  SieveScript/get lists it and SieveScript/set may activate it, but only
+  VacationResponse/set changes it, and nothing destroys it (RFC 9661 §4). A
+  script the responder wrote under its earlier name, `bulwark-vacation`, is
+  listed as `vacation` and moved to that name by the next write. The
+  responder knows its script by a marker line in it: a `vacation` script
+  another client wrote is an ordinary script, left alone, and the responder
+  then keeps its own under `bulwark-vacation`. SieveScript/set gives neither
+  name to another script.
 - SMTP Submission via nodemailer.
 - CardDAV (RFC 6352) for AddressBook and ContactCard. Reads are live
   PROPFIND / `addressbook-multiget`; writes are `PUT` with `If-None-Match: *`
@@ -126,6 +181,11 @@ Backends:
   A CardDAV account with no collections at all (a fresh Radicale user, for
   example) gets a `Contacts` address book created on the first
   `ContactCard/set`.
+  An address book's `myRights` follow the `DAV:current-user-privilege-set`
+  the server reports (RFC 3744 §5.4): without `write-content`, `write` or
+  `all`, `mayWrite` and `mayDelete` are false, `ContactCard/set` refuses
+  writes into the book as `forbidden`, and the default book is the first
+  writable one. A server that reports no privileges keeps full rights.
   Requests, and the user's credentials, go only to the configured `carddav`
   host, port and scheme. An href or a redirect that points anywhere else is
   not followed, during discovery too; a redirect on the same host is (at most
@@ -134,6 +194,21 @@ Backends:
   configured directly: set `host`, `port` and `secure` to the server the
   redirect leads to, and `basePath` to the DAV root there, or `principalPath`
   to the user's principal to skip discovery.
+- CalDAV (RFC 4791) for Calendar and CalendarEvent. Event lists are a
+  `calendar-query` with the JMAP `after` / `before` range passed through as a
+  `time-range`; bodies come from `calendar-multiget` and are projected to
+  JSCalendar. Recurring series are returned as rules plus overrides, not
+  expanded; tasks (VTODO) are skipped. Writes are `PUT` (`If-None-Match: *` /
+  `If-Match`) and `DELETE`; an update re-serialises the event but keeps its
+  VTIMEZONEs and any properties the projection doesn't model. Moving an event
+  to another calendar is rejected, and the server's own scheduling decides
+  whether attendees get invitations (`sendSchedulingMessages` is ignored).
+  `CalendarEvent/changes` uses `sync-collection` (RFC 6578) where a calendar
+  offers a sync token; a calendar with only a `getctag`, or with neither (then
+  a digest of its members' etags stands in), can tell that it changed but not
+  what, and the client lists it again. CalDAV has no push: while a client has
+  an event stream open, the proxy checks its calendars every
+  `CALDAV_POLL_SECONDS` and sends a `StateChange` when they moved.
 
 Auth and storage:
 
@@ -142,8 +217,9 @@ Auth and storage:
 - HTTP-side: `Authorization: Bearer <token>` (HMAC-SHA-256 session tokens) and
   `Authorization: Basic ...` (probed against IMAP, then cached for 5 min).
 - Credentials sealed with AES-256-GCM and stored in SQLite.
-- State, mailboxes, identities, vacation cache, push subscriptions, and the
-  upload table all live in a single better-sqlite3 database under `DATA_DIR`.
+- State, mailboxes, identities, vacation cache, Sieve script ids, push
+  subscriptions, and the upload table all live in a single better-sqlite3
+  database under `DATA_DIR`.
 
 Sort and filter:
 
@@ -203,6 +279,15 @@ curl -fsSLo compose.prod.yml https://raw.githubusercontent.com/bulwarkmail/legac
 $EDITOR providers.json   # point the `generic` entry at your IMAP/SMTP/Sieve/CardDAV hosts
 
 docker compose -f compose.prod.yml up -d
+```
+
+The compose file pulls `ghcr.io/bulwarkmail/legacy-proxy:1.0`, which follows
+the 1.0.x releases. Each release is also tagged with its full version
+(`1.0.0`); `latest` and `main` follow the main branch and are not releases.
+Every image carries a signed build provenance attestation:
+
+```bash
+gh attestation verify oci://ghcr.io/bulwarkmail/legacy-proxy:1.0.0 --owner bulwarkmail
 ```
 
 `curl http://localhost:8080/healthz` returns `{"ok":true}` once the server is
@@ -417,6 +502,30 @@ proxy's address and all of them share one budget. The same goes for a webmail in
 front of the proxy, which checks every user's sign-in from its own server: put
 the webmail server's address in `TRUST_PROXY` too.
 
+### Only for users of your webmail
+
+By default anyone with an account at one of your providers can sign in
+through the proxy. To keep it for the users of your own Bulwark, set the same
+random value as `LOGIN_GRANT_SECRET` here and in Bulwark (at least 32
+characters, for example from `openssl rand -base64 32`), and mark the proxy's
+server entry in Bulwark as only usable as an extra account.
+
+The proxy then refuses a login for an address it has no account for yet,
+with `401` and before it looks up a provider or contacts a mail server,
+unless the login carries a grant from Bulwark in the `X-Bulwark-Login-Grant`
+header. Bulwark sends one from its own server when a user who is signed in to
+your main mail server adds the address as an extra account. A grant is good
+for one login of that address at this proxy (`PUBLIC_URL`), for one minute
+(30 seconds of clock difference allowed), and only once. The log names the
+Bulwark account each new address was added from.
+
+Addresses that already have an account here sign in as before, over
+`/api/login` and HTTP Basic, without a grant: the browser keeps talking to
+the proxy directly, and a user who signs in again days later needs no new
+grant. Accounts from before you set the secret stay; delete the ones you
+don't want from the database. The Gmail API connection has its own allowlist,
+`GMAIL_ALLOWED_EMAILS`.
+
 ### Provider selection
 
 Every login resolves to exactly one provider, in this order:
@@ -480,9 +589,10 @@ you turn discovery on, or their users may be sent to the servers their domain
 publishes. Users who type a name without `@` always get `DEFAULT_PROVIDER`.
 
 A discovered provider is used like an entry in `providers.json`, with IMAP and
-SMTP only: no ManageSieve (vacation replies) and no CardDAV. Accounts on it are
-stored under the key `discovered:<domain>`. Once the mail server accepts a
-login, the provider is kept in the database, so the domain's accounts keep
+SMTP only: no ManageSieve (vacation replies, Sieve filters) and no CardDAV.
+Accounts on it are stored under the key `discovered:<domain>`. Once the mail
+server accepts a login, the provider is kept in the database, so the domain's
+accounts keep
 working after a restart and while discovery has no answer. A later discovery
 that finds other servers replaces it after the next successful login. With
 `DISCOVERY` unset, kept providers are not used. If you later add the domain to
@@ -510,7 +620,11 @@ The proxy is public, so what a domain publishes is not trusted:
   `imap.hoster.net`). It does not limit where the autoconfig file is fetched
   from. Kept providers that no longer match are not used.
 - The autoconfig fetch has a 5 second timeout and reads at most 64 KB. It
-  follows redirects only to https on the same host and port. DNS lookups time
+  follows at most three redirects, only to https and to a host name, which may
+  be another host (shared hosters send the domain's `/.well-known` URL to their
+  own autoconfig host). Each hop is checked like the first: public addresses
+  only, a connection to the checked address, and a certificate valid for that
+  hop's host. Plain http is never fetched. DNS lookups time
   out after 3 seconds, and one domain's whole discovery after 10 seconds.
 - Answers are cached in memory per domain: found servers for an hour, nothing
   found for 5 minutes, at most 1,000 domains. Logins for one domain at the same
@@ -639,7 +753,8 @@ Google Testing refresh tokens with Gmail scopes expire after seven days; reconne
 when consent expires or is revoked.
 
 To remove an account, revoke its Google grant and delete everything the bridge stored
-for it (tokens, bridge password, cache, draft mappings, send ledger and queues):
+for it (tokens, bridge password, cache, draft mappings, signatures, send ledger and
+queues):
 
 ```bash
 npm run gmail:disconnect -- tester@gmail.com
@@ -721,17 +836,20 @@ made in Gmail itself are picked up by the incremental sync described below.
 Set `GMAIL_COMPOSE_ENABLED=true` together with `GMAIL_WRITE_ENABLED=true` to enable
 composition. The existing verified `gmail.modify` grant is sufficient; reload the
 client to discover the submission capability. By default the only identity is the
-connected account address.
+connected account address. `Identity/set` changes only `textSignature` and
+`htmlSignature`; the bridge keeps them in `gmail.sqlite3` and returns them from
+`Identity/get`. Name, reply-to and bcc are managed in Gmail: a patch may repeat
+their current values, as an address form sends the whole identity, and is refused
+if it changes them. Google signatures are not imported.
 
 Set `GMAIL_ALIASES_ENABLED=true` to also expose the addresses configured under
 Gmail's "Send mail as" (`users.settings.sendAs`, readable with the existing
 `gmail.modify` grant, no new consent) as JMAP identities. The primary address keeps
 its identity id and gains Gmail's display name and reply-to; every alias whose
 verification status is `accepted` gets a stable id derived from the account and the
-address. Pending or failed aliases are never offered. Identities are read-only:
-create or edit aliases in Gmail or the Workspace admin console. Signatures are left
-empty on purpose so the client's own signatures apply; Google signatures are not
-imported. Settings are cached for five minutes; if Gmail settings are temporarily
+address. Pending or failed aliases are never offered. Create or edit aliases in
+Gmail or the Workspace admin console; each alias keeps its own signature, set as
+above. Settings are cached for five minutes; if Gmail settings are temporarily
 unreachable, `Identity/get` degrades to the primary address. Drafts and MIME
 imports may use any listed address in `From`. Before sending, the bridge re-reads
 the settings: an alias removed meanwhile yields `forbiddenFrom` and the draft is
@@ -834,6 +952,28 @@ exposing Google tokens or upstream errors. Uncertain sends explicitly instruct t
 user to check Sent and leave the durable submission intent in place across restarts.
 Reply composition resolves the parent Message-ID in the same account and supplies
 Gmail's native thread ID only when the parent header and normalized subject match.
+
+### Gmail API quota
+
+Google gives one user of a Cloud project 6,000 quota units a minute (projects created
+from 1 May 2026) and prices each call: reading a message costs 20 units, 60 with its
+body; a thread 40; a listing of 500 ids 5. The bridge spends at most nine tenths of
+the minute's allowance per account and, when a request would have to wait more than
+twenty seconds for it, answers `serverUnavailable` with the time to retry instead.
+If your project has a different per-user limit (an earlier project, or a raised
+quota), set `GMAIL_QUOTA_PER_MINUTE` to it.
+
+### Thread index
+
+Gmail charges 40 quota units to say which messages are in a conversation, and a
+client asks that of every row it lists. The bridge therefore keeps its own index of
+every message and its thread: it lists the account once in the background (5 units
+per 500 messages, about 45 seconds for 100,000 messages), keeps it current from the
+history each sync already reads, and lists it again once a week (the index in use
+keeps answering meanwhile) or when Gmail's history can no longer be replayed. Until
+the first listing is complete, and for any thread the index does not know,
+conversations are read from Gmail as before. `GMAIL_THREAD_INDEX=false`
+turns it off.
 
 ### Push notifications (Cloud Pub/Sub)
 
@@ -945,6 +1085,7 @@ network and needs no published port at all. Publish it on all interfaces
 | `DATA_DIR`                 | `./data` (or `/data` in Docker)    | SQLite database, vault entries, upload bodies        |
 | `VAULT_KEY`                | required                           | base64 of 32 bytes; AES-256-GCM credential vault     |
 | `SESSION_HMAC_KEY`         | required                           | base64 of 32 bytes; HMAC-SHA-256 over session tokens |
+| `LOGIN_GRANT_SECRET`       | unset (off)                        | 32+ characters, same value as in Bulwark; new addresses need a grant, see [Only for users of your webmail](#only-for-users-of-your-webmail) |
 | `DEFAULT_PROVIDER`         | `generic`                          | provider key when `/api/login` omits one             |
 | `PROVIDERS_FILE`           | `/etc/legacy-proxy/providers.json` | provider catalogue                                   |
 | `DISCOVERY`                | unset (off)                        | `autoconfig`, `srv` or both; see [Discovery](#discovery) |
@@ -955,12 +1096,16 @@ network and needs no published port at all. Publish it on all interfaces
 | `MAX_OBJECTS_IN_SET`       | `500`                              | advertised and enforced (see below)                  |
 | `MAX_SIZE_UPLOAD`          | `50_000_000` (50 MB)               | upload endpoint body limit, advertised in caps       |
 | `MAX_UPLOAD_STORAGE_PER_ACCOUNT` | `100_000_000` (100 MB)       | pending uploads one account may have stored          |
+| `BLOB_CACHE_MAX_BYTES`     | `268435456` (256 MiB)              | total size of cached mail parts                      |
+| `BLOB_CACHE_MAX_PART_BYTES`| `50_000_000` (50 MB)               | largest part kept when a new message is built from it; `0` keeps none |
+| `BLOB_CACHE_TTL_HOURS`     | `168` (7 days)                     | how long a cached part is kept                       |
 | `MAX_SIZE_REQUEST`         | `10_000_000` (10 MB)               | JMAP POST body limit, advertised in caps             |
 | `MAX_CALLS_IN_REQUEST`     | `64`                               | per-envelope method-call cap                         |
 | `JMAP_DEBUG`               | unset                              | set to `1` to log every request/response shape       |
 | `LOG_SUBMISSION_ADDRESSES` | unset                              | set to `1` to log sender and recipients of each send |
 | `PUSH_ALLOW_PRIVATE_URLS`  | unset                              | set to `1` to allow push URLs on private networks and plain `http` (IMAP backend) |
 | `TRUST_PROXY`              | unset                              | reverse proxy addresses or ranges; see below         |
+| `CALDAV_POLL_SECONDS`      | `120`                              | CalDAV change check for open event streams; `0` off  |
 
 The limits the Session resource advertises are the ones the proxy enforces:
 
@@ -978,6 +1123,9 @@ The limits the Session resource advertises are the ones the proxy enforces:
   of pending uploads stored (they expire after 24 hours). An upload past that is
   answered `413` with the `urn:ietf:params:jmap:error:limit` problem and
   `"limit": "maxUploadStoragePerAccount"`.
+- Attachments: an `Email/set` create whose attachments together exceed
+  `maxSizeAttachmentsPerEmail` is answered `tooLarge`, before anything is
+  written to the mail server.
 - Event streams: at most 10 open per account. The eleventh closes the oldest.
 
 The Gmail backend advertises and enforces its own object limits (100 per get,
@@ -1050,15 +1198,17 @@ entry. If you set `TRUST_PROXY=1` or `TRUST_PROXY=true` before, replace it with
 the reverse proxy's address or network when you upgrade.
 
 `providers.example.json` ships entries for Gmail and a generic
-`$IMAP_HOST` / `$SMTP_HOST` / `$SIEVE_HOST` / `$CARDDAV_HOST` template.
-A `null` for any of `sieve` or `carddav` is allowed; the corresponding JMAP
-methods will then either return empty results or, for vacation, reject with
-the underlying ManageSieve error. An optional `domains` array on a provider
-opts it into domain-based [provider selection](#provider-selection);
+`$IMAP_HOST` / `$SMTP_HOST` / `$SIEVE_HOST` / `$CARDDAV_HOST` / `$CALDAV_HOST`
+template. A `null` for any of `sieve`, `carddav` or `caldav` is allowed; the
+corresponding JMAP methods will then either return empty results or, for
+vacation and Sieve scripts, answer `forbidden`. An optional `domains`
+array on a provider opts it into domain-based
+[provider selection](#provider-selection);
 `providers.two-servers.example.json` shows two providers wired up that way.
 CardDAV logs in with the user's mail credentials. When the DAV server wants
 a different login (mailbox.org app passwords, for example, are scoped to one
-service), set `username`, `password` and `forUser` on the `carddav` entry:
+service), set `username`, `password` and `forUser` on the `carddav` / `caldav`
+entry:
 
 ```json
 "carddav": { "host": "dav.mailbox.org", "port": 443, "secure": true,
@@ -1069,6 +1219,15 @@ service), set `username`, `password` and `forUser` on the `carddav` entry:
 A provider's settings apply to everyone who logs in through it, so the DAV
 login is used only for the mail login named in `forUser`; everyone else keeps
 their own. Setting some of the three keys but not all is an error.
+
+An optional `caldav` entry (same shape as `carddav`, discovery default
+`/.well-known/caldav`) turns on calendars.
+
+When a server wants only the part of the login before the `@` (`alice`
+instead of `alice@example.org`), set `"localPartLogin": true` on its entry.
+Each of `imap`, `smtp`, `sieve`, `carddav` and `caldav` takes it on its own,
+so set it on every entry whose server needs it. A separate DAV login set with
+`username` is used as written.
 
 ### Encryption to the mail server
 
@@ -1116,8 +1275,8 @@ the Gmail bridge the Google grant, the cache and uploaded files. Each table has 
 key of its own derived from `VAULT_KEY` (HKDF-SHA256), and every value is bound
 to its row: the table, the account and the row's key go in as associated data, so
 a value copied into another account's row does not open there. Values sealed by
-earlier versions (with `VAULT_KEY` itself and no binding) are rewritten on the
-first start of this version, in one transaction per database: stored IMAP
+0.2.0 and earlier (with `VAULT_KEY` itself and no binding) are rewritten on the
+first start of 1.0.0 or later, in one transaction per database: stored IMAP
 credentials and Google grants are sealed again for their row (users stay signed
 in), Gmail cache entries are dropped and fetched again, and uploads stored in
 clear are sealed for their row. That happens once; afterwards a value in the
@@ -1135,7 +1294,7 @@ sign-in tokens are stored only as keyed hashes: an HMAC-SHA256, under a key deri
 from `VAULT_KEY`, of the secret's SHA-256, with a MAC that ties each row to its
 account, its sign-in date and its expiry. Without the key nobody can write a row
 that a password or token of their choosing opens, or move their own row to
-another account. The first start of this version keys the plain SHA-256 hashes
+another account. The first start of 1.0.0 or later keys the plain SHA-256 hashes
 earlier versions stored, so existing bridge passwords and sign-ins keep working.
 
 Each database keeps a value sealed under the key. The proxy checks both databases
@@ -1155,22 +1314,28 @@ every bridge sign-in signs in again, the Gmail cache is fetched again and
 pending uploads are attached again. To start over without the key,
 move `proxy.db` and `gmail.sqlite3` out of `DATA_DIR`.
 
-### Upgrading and rolling back
+### Upgrading from 0.2.0 and rolling back
 
-- The first start of this version rewrites what earlier versions sealed and keys
+- Some settings 0.2.0 accepted now stop the proxy at start, with one line that
+  says what to change: plain connections to the mail server (see
+  [Encryption to the mail server](#encryption-to-the-mail-server)), and
+  `TRUST_PROXY=1` or `true` (see [Configuration](#configuration)). Push relays
+  on `http` or a private network need `PUSH_ALLOW_PRIVATE_URLS=1` (see
+  [What works](#what-works)).
+- The first start of 1.0.0 rewrites what earlier versions sealed and keys
   the hashes of bridge passwords and sign-in tokens (see above); nothing else to
   do.
 - Gmail bridge sign-ins made before the upgrade are dated at the upgrade, so all
   of them end in the same minute one year after it; those users then sign in
   again.
-- Rolling back to an earlier version: it can't open what this version sealed, so
+- Rolling back to 0.2.0: it can't open what 1.0.0 sealed, so
   IMAP users sign in again, Gmail accounts reconnect, the cache refills, and
-  uploads from the last day are attached again. It doesn't find this version's
+  uploads from the last day are attached again. It doesn't find 1.0.0's
   keyed hashes either: bridge passwords must be issued again and bridge
-  sign-ins sign in again. (The retired refresh tokens this version keeps, up to
-  180 days so that a copy can be recognised, are among them: an earlier version
+  sign-ins sign in again. (The retired refresh tokens 1.0.0 keeps, up to
+  180 days so that a copy can be recognised, are among them: 0.2.0
   doesn't rotate refresh tokens and would accept them again if it could find
-  them.) Coming back to this version after that: what the earlier version sealed
+  them.) Coming back to 1.0.0 after that: what 0.2.0 sealed
   or issued in the meantime doesn't open (sign in, reconnect, issue a bridge
   password, attach again).
 
@@ -1201,10 +1366,11 @@ src/
   backends/        legacy transport bindings for authenticated JMAP requests
   jmap/            session, router, capabilities, errors, refs, eventsource hub
     methods/       per-type handlers (mailbox, email, threads, identity,
-                   submission, vacation, contacts, push)
+                   submission, vacation, sieve, contacts, push)
   imap/            imapflow client/pool, fetcher, search compiler, header parsing
   smtp/            nodemailer submission
-  sieve/           ManageSieve client, vacation script generator
+  sieve/           ManageSieve client, master script and active-script switch,
+                   capability probe, vacation script generator
   carddav/         CardDAV client + vCard / JSContact translation
   push/            PushDispatcher (SSE + relay fan-out), PushIdleManager
   auth/            session tokens, AES-256-GCM credential vault, providers

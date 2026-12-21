@@ -2,6 +2,25 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { validateProviders } from "../auth/providers.js";
+import { parseLoginGrantSecret } from "../auth/loginGrant.js";
+
+export interface DavConfig {
+  host: string;
+  port: number;
+  secure?: boolean;
+  allowPlaintext?: boolean;
+  /** Log in with the part of the mail login before the `@`, as on IMAP. */
+  localPartLogin?: boolean;
+  basePath?: string;
+  principalPath?: string;
+  /**
+   * DAV login for the one mail login named in `forUser`, when it differs
+   * from the mail login. Everyone else keeps their IMAP credentials.
+   */
+  username?: string;
+  password?: string;
+  forUser?: string;
+}
 
 export interface ProviderConfig {
   /**
@@ -16,25 +35,13 @@ export interface ProviderConfig {
   // before credentials are sent. A connection with neither is refused unless
   // the host is loopback or `allowPlaintext` is true (see auth/providers.ts).
   // `localPartLogin`: log in with the part of the user name before the `@`
-  // (set only by discovery, see auth/providers.ts loginName).
+  // (set by discovery or in providers.json, see auth/providers.ts loginName).
   imap: { host: string; port: number; secure?: boolean; starttls?: boolean; allowPlaintext?: boolean; localPartLogin?: boolean };
   smtp: { host: string; port: number; secure?: boolean; starttls?: boolean; allowPlaintext?: boolean; localPartLogin?: boolean };
-  sieve: { host: string; port: number; secure?: boolean; starttls?: boolean; allowPlaintext?: boolean } | null;
-  carddav: {
-    host: string;
-    port: number;
-    secure?: boolean;
-    allowPlaintext?: boolean;
-    basePath?: string;
-    principalPath?: string;
-    /**
-     * DAV login for the one mail login named in `forUser`, when it differs
-     * from the mail login. Everyone else keeps their IMAP credentials.
-     */
-    username?: string;
-    password?: string;
-    forUser?: string;
-  } | null;
+  sieve: { host: string; port: number; secure?: boolean; starttls?: boolean; allowPlaintext?: boolean; localPartLogin?: boolean } | null;
+  carddav: DavConfig | null;
+  /** Optional; omitted or null means no calendars. */
+  caldav?: DavConfig | null;
   auth: { mech: string[] };
   /**
    * Set on a provider found by discovery (auth/discovery.ts), never in
@@ -68,6 +75,11 @@ export interface AppConfig {
   dataDir: string;
   vaultKey: Buffer;
   sessionHmacKey: Buffer;
+  /**
+   * `LOGIN_GRANT_SECRET`: when set, a login for an address without an
+   * account needs a grant from the operator's webmail (auth/loginGrant.ts).
+   */
+  loginGrantSecret?: Buffer;
   defaultProvider: string;
   providers: Record<string, ProviderConfig>;
   /** `DISCOVERY` and `DISCOVERY_ALLOWED_HOSTS`; missing means discovery is off. */
@@ -78,6 +90,8 @@ export interface AppConfig {
    * key from here; the server fills it from the database at start.
    */
   discovered?: Map<string, ProviderConfig>;
+  /** How often open event streams get a CalDAV change check, in seconds; 0 = never. */
+  caldavPollSeconds: number;
   limits: {
     maxConcurrentRequests: number;
     maxObjectsInGet: number;
@@ -88,6 +102,17 @@ export interface AppConfig {
     maxSizeRequest: number;
     maxCallsInRequest: number;
   };
+  /** Bounds of the SQLite cache of mail parts (downloads, parts a new message is built from). */
+  blobCache: { maxTotalBytes: number; maxPartBytes: number; ttlMs: number };
+}
+
+// Default two minutes: CalDAV has no push, so clients poll, and every check is
+// one PROPFIND per account. Below 30 s would only add load on the DAV server.
+function pollSeconds(v: string | undefined): number {
+  if (v === undefined || v === "") return 120;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) throw new Error("CALDAV_POLL_SECONDS must be a number of seconds, 0 to turn it off");
+  return n === 0 ? 0 : Math.max(30, n);
 }
 
 function reqEnv(name: string): string {
@@ -327,6 +352,7 @@ export function loadConfig(): AppConfig {
     dataDir,
     vaultKey: b64Key("VAULT_KEY", null),
     sessionHmacKey: b64Key("SESSION_HMAC_KEY", null),
+    loginGrantSecret: parseLoginGrantSecret(process.env.LOGIN_GRANT_SECRET),
     defaultProvider: process.env.DEFAULT_PROVIDER ?? "generic",
     providers,
     discovery: {
@@ -334,6 +360,7 @@ export function loadConfig(): AppConfig {
       allowedHosts: parseDiscoveryAllowedHosts(process.env.DISCOVERY_ALLOWED_HOSTS),
     },
     discovered: new Map(),
+    caldavPollSeconds: pollSeconds(process.env.CALDAV_POLL_SECONDS),
     limits: {
       maxConcurrentRequests: Number(process.env.MAX_CONCURRENT_REQUESTS ?? 10),
       maxObjectsInGet: Number(process.env.MAX_OBJECTS_IN_GET ?? 500),
@@ -342,6 +369,11 @@ export function loadConfig(): AppConfig {
       maxUploadStoragePerAccount: Number(process.env.MAX_UPLOAD_STORAGE_PER_ACCOUNT ?? 100_000_000),
       maxSizeRequest: Number(process.env.MAX_SIZE_REQUEST ?? 10_000_000),
       maxCallsInRequest: Number(process.env.MAX_CALLS_IN_REQUEST ?? 64),
+    },
+    blobCache: {
+      maxTotalBytes: Number(process.env.BLOB_CACHE_MAX_BYTES ?? 256 * 1024 * 1024),
+      maxPartBytes: Number(process.env.BLOB_CACHE_MAX_PART_BYTES ?? 50_000_000),
+      ttlMs: Number(process.env.BLOB_CACHE_TTL_HOURS ?? 168) * 60 * 60_000,
     },
   };
 }

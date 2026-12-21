@@ -1,10 +1,12 @@
 import type { ImapFlow } from "imapflow";
 import type { AccountRow, Store } from "../../state/store.js";
+import type { ImapPool } from "../../imap/pool.js";
 import { inferRole } from "../../mapping/mailboxRoles.js";
 import { decodeMailboxId, encodeMailboxId } from "../../mapping/ids.js";
 import { decodeCounterState, encodeCounterState } from "../../state/states.js";
 import { JmapError, accountNotFound, invalidArguments, notFound } from "../errors.js";
 import { changesFromLog } from "./_shared.js";
+import { log } from "../../util/log.js";
 import {
   changesOrCannotCalculate,
   queryChangesOrCannotCalculate,
@@ -48,10 +50,14 @@ export interface MailboxJson {
 interface ListCacheEntry {
   list: MailboxJson[];
   state: number;
+  /** The account's Email state when the LIST went out (see `opts.matchEmailState`). */
+  emailState: number;
   refreshedAt: number;
 }
 const listCache = new Map<number, ListCacheEntry>();
 const LIST_CACHE_HARD_TTL_MS = 30_000;
+const LIST_CACHE_STALE_MS = 30 * 60_000;
+const listRefresh = new Map<number, Promise<void>>();
 
 // What the last LIST reported for each folder, by account and path. With
 // LIST-STATUS this costs nothing extra, and it lets the thread index tell a
@@ -78,20 +84,72 @@ export function recordMailboxUpdates(store: Store, accountId: number, mailboxIdx
   else store.bumpState(accountId, "mailbox");
 }
 
+function scheduleListRefresh(pool: ImapPool, account: AccountRow, store: Store): void {
+  if (listRefresh.has(account.id)) return;
+  const job = (async () => {
+    let lease: { client: ImapFlow; release: () => void } | null = null;
+    try {
+      lease = await pool.acquire(account, "bulk");
+      await listMailboxes(lease.client, account, store, { force: true });
+    } catch (err) {
+      log.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        "mailbox list refresh failed",
+      );
+    } finally {
+      lease?.release();
+    }
+  })();
+  listRefresh.set(account.id, job);
+  void job.finally(() => {
+    if (listRefresh.get(account.id) === job) listRefresh.delete(account.id);
+  });
+}
+
+/** A folder the server lists but won't SELECT (RFC 3501 \Noselect, RFC 5258 \NonExistent). */
+function isNoselect(flags: Iterable<string> | undefined): boolean {
+  for (const f of flags ?? []) {
+    const l = f.toLowerCase();
+    if (l === "\\noselect" || l === "\\nonexistent") return true;
+  }
+  return false;
+}
+
+/**
+ * `matchEmailState` also refreshes when the Email state moved since the last
+ * LIST: a flag changed on another device moves only that, and a caller that
+ * relies on the folders' HIGHESTMODSEQ (the account-wide Email/query) must
+ * not judge by statuses from before the change.
+ *
+ * A list past the short TTL but younger than 30 minutes, whose mailbox and
+ * email states still match, is returned immediately. The recount runs on the
+ * bulk connection. A state mismatch, including an IDLE bump, still waits for
+ * a new LIST.
+ */
 export async function listMailboxes(
   client: ImapFlow,
   account: AccountRow,
   store: Store,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; matchEmailState?: boolean; pool?: ImapPool } = {},
 ): Promise<MailboxJson[]> {
   if (!opts.force) {
     const cached = listCache.get(account.id);
     if (cached) {
-      const fresh = Date.now() - cached.refreshedAt < LIST_CACHE_HARD_TTL_MS;
+      const age = Date.now() - cached.refreshedAt;
+      const fresh = age < LIST_CACHE_HARD_TTL_MS;
       const stateMatch = cached.state === store.getState(account.id, "mailbox");
-      if (fresh && stateMatch) return cached.list;
+      const emailMatch = !opts.matchEmailState || cached.emailState === store.getState(account.id, "email");
+      if (fresh && stateMatch && emailMatch) return cached.list;
+      if (opts.pool && stateMatch && emailMatch && age < LIST_CACHE_STALE_MS) {
+        scheduleListRefresh(opts.pool, account, store);
+        return cached.list;
+      }
     }
   }
+  // Taken before the LIST, so a change that lands while it runs leaves the
+  // entry looking older than it is, never newer.
+  const mailboxState = store.getState(account.id, "mailbox");
+  const emailState = store.getState(account.id, "email");
   const list = await client.list({
     statusQuery: {
       messages: true, unseen: true, uidNext: true, uidValidity: true,
@@ -116,12 +174,12 @@ export async function listMailboxes(
 
   const upsert = store.prep(
     `INSERT INTO mailbox(account_id, name, parent_id, delim, role, special_use,
-                         uidvalidity, highest_modseq, total, unread, subscribed, last_seen)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                         uidvalidity, highest_modseq, total, unread, subscribed, last_seen, noselect)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(account_id, name) DO UPDATE SET
        delim=excluded.delim, role=excluded.role, special_use=excluded.special_use,
        total=excluded.total, unread=excluded.unread, subscribed=excluded.subscribed,
-       last_seen=excluded.last_seen
+       last_seen=excluded.last_seen, noselect=excluded.noselect
      RETURNING id`,
   );
 
@@ -143,6 +201,7 @@ export async function listMailboxes(
         it.status?.unseen ?? 0,
         it.subscribed ? 1 : 0,
         Date.now(),
+        isNoselect(it.flags) ? 1 : 0,
       ) as { id: number };
       idByPath.set(it.path, row.id);
     }
@@ -170,16 +229,18 @@ export async function listMailboxes(
     id: number;
     name: string;
     parent_id: number | null;
+    delim: string | null;
     role: string | null;
     total: number;
     unread: number;
     subscribed: number;
+    noselect: number;
   }>;
 
   const sortOrders = store.getMailboxSortOrders(account.id);
   const projected = rows.map((r) => ({
     id: encodeMailboxId({ accountIdx: account.id, mailboxIdx: r.id }),
-    name: leafName(r.name),
+    name: leafName(r.name, r.delim),
     parentId: r.parent_id ? encodeMailboxId({ accountIdx: account.id, mailboxIdx: r.parent_id }) : null,
     role: r.role,
     sortOrder: sortOrders.get(r.id) ?? 0,
@@ -187,25 +248,34 @@ export async function listMailboxes(
     unreadEmails: r.unread,
     totalThreads: r.total,
     unreadThreads: r.unread,
+    // A \Noselect folder (Gmail's "[Gmail]") only holds other folders: it
+    // can't be opened, so it holds no mail and takes none.
     myRights: {
-      mayReadItems: true,
-      mayAddItems: true,
-      mayRemoveItems: true,
-      maySetSeen: true,
-      maySetKeywords: true,
+      mayReadItems: r.noselect !== 1,
+      mayAddItems: r.noselect !== 1,
+      mayRemoveItems: r.noselect !== 1,
+      maySetSeen: r.noselect !== 1,
+      maySetKeywords: r.noselect !== 1,
       mayCreateChild: true,
       mayRename: r.role == null,
       mayDelete: r.role == null,
-      maySubmit: true,
+      maySubmit: r.noselect !== 1,
     },
     isSubscribed: r.subscribed === 1,
   }));
   listCache.set(account.id, {
     list: projected,
-    state: store.getState(account.id, "mailbox"),
+    state: mailboxState,
+    emailState,
     refreshedAt: Date.now(),
   });
   return projected;
+}
+
+/** Forget every account's cached folder list and statuses (tests start each from scratch). */
+export function resetMailboxListCache(): void {
+  listCache.clear();
+  liveStatus.clear();
 }
 
 // Force the next listMailboxes() call to re-run LIST (used after Mailbox/set).
@@ -261,14 +331,15 @@ export async function refreshMailboxCounts(
   }
 }
 
-function leafName(path: string): string {
-  const idx = Math.max(path.lastIndexOf("/"), path.lastIndexOf("."));
-  return idx >= 0 ? path.slice(idx + 1) : path;
+/** The last level of a folder path, cut only at the server's own delimiter: a "." or "/" in a name is part of it. */
+function leafName(path: string, delim: string | null): string {
+  const idx = delim ? path.lastIndexOf(delim) : -1;
+  return idx >= 0 ? path.slice(idx + delim!.length) : path;
 }
 
 export async function mailboxGet(
   args: { accountId: string; ids: string[] | null; properties?: string[] | null },
-  ctx: { account: AccountRow; client: ImapFlow; store: Store },
+  ctx: { account: AccountRow; client: ImapFlow; store: Store; pool?: ImapPool },
 ): Promise<{ accountId: string; state: string; list: Partial<MailboxJson>[]; notFound: string[] }> {
   if (typeof args.accountId !== "string") throw invalidArguments("accountId is required");
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
@@ -278,7 +349,7 @@ export async function mailboxGet(
   if (args.properties != null && !Array.isArray(args.properties)) {
     throw invalidArguments("properties must be an array or null");
   }
-  const all = await listMailboxes(ctx.client, ctx.account, ctx.store);
+  const all = await listMailboxes(ctx.client, ctx.account, ctx.store, { pool: ctx.pool });
   const list = args.ids ? all.filter((m) => args.ids!.includes(m.id)) : all;
   const notFound = args.ids ? args.ids.filter((id) => !all.some((m) => m.id === id)) : [];
   // RFC 8620 §5.1: if `properties` is given, return only those properties (id
@@ -322,7 +393,7 @@ export interface MailboxQueryArgs {
 // parentId, role). Sort is best-effort: we order by sortOrder then name.
 export async function mailboxQuery(
   args: MailboxQueryArgs,
-  ctx: { account: AccountRow; client: ImapFlow; store: Store },
+  ctx: { account: AccountRow; client: ImapFlow; store: Store; pool?: ImapPool },
 ): Promise<{
   accountId: string;
   queryState: string;
@@ -332,7 +403,7 @@ export async function mailboxQuery(
   ids: string[];
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
-  const all = await listMailboxes(ctx.client, ctx.account, ctx.store);
+  const all = await listMailboxes(ctx.client, ctx.account, ctx.store, { pool: ctx.pool });
   let result = all;
   const f = args.filter;
   if (f) {
@@ -674,7 +745,7 @@ async function applyMailboxUpdate(
   const renameParent = "parentId" in patch ? (patch.parentId as string | null | undefined) : undefined;
   if (renameName !== undefined || renameParent !== undefined) {
     const delim = row.delim || "/";
-    const currentLeaf = leafName(row.name);
+    const currentLeaf = leafName(row.name, delim);
     const nextLeaf = renameName ?? currentLeaf;
     let nextParentPath = "";
     if (renameParent !== undefined) {
@@ -688,8 +759,8 @@ async function applyMailboxUpdate(
       }
     } else {
       // keep current parent
-      const slash = Math.max(row.name.lastIndexOf(delim), row.name.lastIndexOf("/"));
-      nextParentPath = slash >= 0 ? row.name.slice(0, slash) : "";
+      const cut = row.name.lastIndexOf(delim);
+      nextParentPath = cut >= 0 ? row.name.slice(0, cut) : "";
     }
     const nextPath = joinPath(nextParentPath, nextLeaf, delim);
     if (nextPath !== row.name) {

@@ -13,6 +13,8 @@ import { dispatch } from "../../src/jmap/router.js";
 import { registerGmailBackend } from "../../src/gmail/backend.js";
 import { CORE_CAPABILITY, MAIL_CAPABILITY, SUBMISSION_CAPABILITY } from "../../src/jmap/capabilities.js";
 import { headerValues, parseAddressList } from "../../src/mapping/buildMime.js";
+import { blobId } from "../../src/gmail/message.js";
+import { asText, parseHeaderBlock } from "../../src/imap/headers.js";
 const email = "writer@example.test";
 const caps = [CORE_CAPABILITY, MAIL_CAPABILITY, SUBMISSION_CAPABILITY];
 const profile = { emailAddress: email, historyId: "1", messagesTotal: 0, threadsTotal: 0 };
@@ -46,7 +48,13 @@ async function setup() {
     if (resource === "profile") return { ...profile, messagesTotal: messages.size };
     if (resource === "labels") return { labels };
     if (resource.startsWith("labels/")) return labels.find((l) => l.id === resource.slice(7));
-    if (resource === "drafts") return { drafts: [...drafts.values()] };
+    if (resource === "drafts")
+      // Like Gmail: drafts in Trash only with includeSpamTrash.
+      return {
+        drafts: [...drafts.values()].filter(
+          (d) => params.includeSpamTrash === "true" || !d.message.labelIds?.includes("TRASH"),
+        ),
+      };
     if (resource.startsWith("drafts/")) {
       const d = drafts.get(resource.slice(7));
       if (!d) throw new JmapError("notFound");
@@ -194,6 +202,8 @@ it.each([
   { subject: "hello\r\nBcc: injected@example.test" },
   { bodyValues: { t: { value: 42 } } },
   { mailboxIds: { l_INBOX: true } },
+  { keywords: { $seen: true } },
+  { keywords: { $draft: true, "$label:todo": false } },
 ])("rejects malformed or spoofed composition %j", async (extra) => {
   const { mail, mutate } = await setup();
   const r = (await mail.methods()["Email/set"]!({
@@ -202,6 +212,70 @@ it.each([
   })) as any;
   expect(r.notCreated.d.type).toBe("invalidProperties");
   expect(mutate).not.toHaveBeenCalled();
+});
+it("saves and sends a draft that carries the tags of the draft it replaces #87", async () => {
+  const { mail, save, request, drafts } = await setup();
+  const keywords = { $draft: true, $seen: true, "$label:todo": true, $flagged: true };
+  const draft = await save({ keywords });
+  // Gmail's new draft has none of them, and the answer says so.
+  expect(draft.keywords).toEqual({ $draft: true, $seen: true });
+  expect(drafts.size).toBe(1);
+  // The webmail's send creates the final draft with the same keywords.
+  const r = await request([
+    ["Email/set", { accountId: mail.accountId, create: { final: { ...draftInput(), keywords } } }, "0"],
+    [
+      "EmailSubmission/set",
+      {
+        accountId: mail.accountId,
+        create: { send: { emailId: "#final", identityId: "gi_" + mail.accountId } },
+      },
+      "1",
+    ],
+  ]);
+  expect((r.methodResponses[1]![1].created as any).send.undoStatus).toBe("final");
+});
+it("keeps the attachment of a draft it replaced for the next save and the send #88", async () => {
+  const { mail, store, save, messages, drafts } = await setup();
+  const bytes = Buffer.from("%PDF-1.4 opened draft attachment");
+  const opened = {
+    id: "opened",
+    threadId: "topened",
+    labelIds: ["DRAFT"],
+    internalDate: "500",
+    payload: {
+      partId: "",
+      mimeType: "multipart/mixed",
+      parts: [
+        { partId: "0", mimeType: "text/plain", body: { data: Buffer.from("Hi").toString("base64url"), size: 2 } },
+        {
+          partId: "1",
+          mimeType: "application/pdf",
+          filename: "offer.pdf",
+          body: { data: bytes.toString("base64url"), size: bytes.length },
+        },
+      ],
+    },
+  };
+  messages.set(opened.id, opened);
+  drafts.set("dopened", { id: "dopened", message: opened });
+  // The webmail keeps the blobId it read from the draft it opened.
+  const attachments = [
+    { blobId: blobId("opened", "1"), type: "application/pdf", name: "offer.pdf", disposition: "attachment" },
+  ];
+  const first = await save({ attachments });
+  const gone = (await mail.methods()["Email/set"]!({ accountId: mail.accountId, destroy: ["m_opened"] })) as any;
+  expect(gone.destroyed).toEqual(["m_opened"]);
+  expect(messages.has("opened")).toBe(false);
+  const second = await save({ attachments });
+  expect(second.id).not.toBe(first.id);
+  const latest = drafts.get([...drafts.keys()].at(-1)!);
+  const parsed = await simpleParser(Buffer.from(latest.message.raw, "base64url"));
+  expect(parsed.attachments[0]!.content).toEqual(bytes);
+  // Downloads of the old blob are answered too, for this account only.
+  expect((await mail.download(attachments[0]!.blobId)).body).toEqual(bytes);
+  expect(store.uploaded("other@example.test", attachments[0]!.blobId)).toBeNull();
+  // A blob nothing kept still fails as before.
+  await expect(mail.download(blobId("opened", "0"))).rejects.toMatchObject({ type: "notFound" });
 });
 it("isolates uploaded blobs by account and expires them", async () => {
   const { mail, store } = await setup();
@@ -247,6 +321,48 @@ it("sends through the Bulwark creation-reference flow and keeps a stable email I
   const query = (await mail.methods()["Email/query"]!({ accountId: mail.accountId, limit: 10 })) as any;
   expect(query.ids).toEqual([created.draft.id]);
   expect(mutate.mock.calls.filter((c) => c[0] === "drafts/send")).toHaveLength(1);
+});
+it("accepts the Sent filing patches other JMAP clients send", async () => {
+  for (const patch of [
+    { "mailboxIds/l_SENT": true, "mailboxIds/l_DRAFT": null, "keywords/$draft": null, "keywords/$seen": true },
+    { mailboxIds: { l_SENT: true }, keywords: { $seen: true } },
+  ]) {
+    const { mail, request, mutate } = await setup();
+    const r = await request([
+      ["Email/set", { accountId: mail.accountId, create: { draft: draftInput() } }, "0"],
+      [
+        "EmailSubmission/set",
+        {
+          accountId: mail.accountId,
+          create: { send: { emailId: "#draft", identityId: "gi_" + mail.accountId } },
+          onSuccessUpdateEmail: { "#send": patch },
+        },
+        "1",
+      ],
+    ]);
+    expect(r.methodResponses.map((x) => x[0])).toEqual(["Email/set", "EmailSubmission/set", "Email/set"]);
+    expect(mutate.mock.calls.filter((c) => c[0] === "drafts/send")).toHaveLength(1);
+  }
+});
+it("refuses a Sent filing patch Gmail would not carry out", async () => {
+  for (const patch of [
+    { "mailboxIds/l_SENT": true, "mailboxIds/l_INBOX": true },
+    { "mailboxIds/l_SENT": null },
+    { "keywords/$flagged": true },
+    { mailboxIds: { l_SENT: true, l_INBOX: true } },
+    { keywords: {} },
+  ]) {
+    const { mail, save, mutate } = await setup();
+    const draft = await save();
+    await expect(
+      mail.methods()["EmailSubmission/set"]!({
+        accountId: mail.accountId,
+        create: { s: { emailId: draft.id, identityId: "gi_" + mail.accountId } },
+        onSuccessUpdateEmail: { "#s": patch },
+      }),
+    ).rejects.toMatchObject({ type: "invalidProperties" });
+    expect(mutate.mock.calls.filter((c) => c[0] === "drafts/send")).toHaveLength(0);
+  }
 });
 it("does not send twice when the same draft is submitted again", async () => {
   const { save, mail, mutate } = await setup();
@@ -300,6 +416,15 @@ it("keeps a draft sendable when Google provably did not send it", async () => {
   const second = (await mail.methods()["EmailSubmission/set"]!(args)) as any;
   expect(second.created.s.undoStatus).toBe("final");
   expect(mutate.mock.calls.filter((c) => c[0] === "drafts/send")).toHaveLength(2);
+});
+it("deletes a draft another tool moved to Trash", async () => {
+  const { mail, drafts, messages } = await setup();
+  const m = { id: "foreign", threadId: "fthread", labelIds: ["DRAFT", "TRASH"], internalDate: "1000", raw: "" };
+  messages.set(m.id, m);
+  drafts.set("fdraft", { id: "fdraft", message: m });
+  const r = (await mail.methods()["Email/set"]!({ accountId: mail.accountId, destroy: ["m_foreign"] })) as any;
+  expect(r.destroyed).toEqual(["m_foreign"]);
+  expect(drafts.size).toBe(0);
 });
 it("forgets the id mapping of a discarded draft", async () => {
   const { save, mail, store } = await setup();
@@ -476,6 +601,64 @@ it("attaches replies to the original Gmail thread after verifying Message-ID and
   await save({ subject: "Changed subject", inReplyTo: ["parent@example.test"] });
   expect(mutate.mock.calls.find((c) => c[0] === "drafts")?.[3].message.threadId).toBeUndefined();
 });
+it("keeps a reply to a forwarded or Outlook-prefixed subject in the original thread", async () => {
+  const { get, mutate, save } = await setup();
+  const implementation = get.getMockImplementation()!;
+  let parentSubject = "";
+  get.mockImplementation(async (resource: string, cost: number, params: any = {}) => {
+    if (resource === "messages") return { messages: [{ id: "parent", threadId: "original-thread" }] };
+    if (resource === "messages/parent")
+      return {
+        id: "parent",
+        threadId: "original-thread",
+        payload: {
+          headers: [
+            { name: "Message-ID", value: "<parent@example.test>" },
+            { name: "Subject", value: parentSubject },
+          ],
+        },
+      };
+    return implementation(resource, cost, params);
+  });
+  const threadOf = async (parent: string, reply: string) => {
+    parentSubject = parent;
+    mutate.mockClear();
+    await save({ subject: reply, inReplyTo: ["parent@example.test"] });
+    return mutate.mock.calls.find((c) => c[0] === "drafts")?.[3].message.threadId;
+  };
+  expect(await threadOf("Fwd: Original", "Re: Original")).toBe("original-thread");
+  expect(await threadOf("FW: Original", "Re: Original")).toBe("original-thread");
+  expect(await threadOf("AW: WG: Original", "Re: Original")).toBe("original-thread");
+  // Bulwark writes the reply prefix of the user's language.
+  expect(await threadOf("Original", "Sv: Original")).toBe("original-thread");
+  expect(await threadOf("Original", "Ответ: Original")).toBe("original-thread");
+  expect(await threadOf("Re[2]: Original", "Yn: Original")).toBe("original-thread");
+  expect(await threadOf("转发：Original", "回复：Original")).toBe("original-thread");
+  expect(await threadOf("Fwd: Original", "Re: Something else")).toBeUndefined();
+  expect(await threadOf("Fwd: Original", "Re: Original plan")).toBeUndefined();
+});
+it("keeps a reply out of a thread whose message only shares the subject", async () => {
+  const { get, mutate, save } = await setup();
+  const implementation = get.getMockImplementation()!;
+  get.mockImplementation(async (resource: string, cost: number, params: any = {}) => {
+    // The search hit is another message with the same subject.
+    if (resource === "messages") return { messages: [{ id: "other", threadId: "other-thread" }] };
+    if (resource === "messages/other")
+      return {
+        id: "other",
+        threadId: "other-thread",
+        payload: {
+          headers: [
+            { name: "Message-ID", value: "<other@example.test>" },
+            { name: "Subject", value: "Fwd: Original" },
+          ],
+        },
+      };
+    return implementation(resource, cost, params);
+  });
+  await save({ subject: "Re: Original", inReplyTo: ["parent@example.test"] });
+  expect(mutate.mock.calls.find((c) => c[0] === "drafts")?.[3].message.threadId).toBeUndefined();
+});
 
 it("imports foreign mail into a writable mailbox through messages.import, mapping keywords to labels", async () => {
   const { mail, request, mutate, messages, get } = await setup();
@@ -570,4 +753,67 @@ it("refuses a draft address that isn't one plain address, and writes names as th
   await save({ to: [{ name: "Doe, Jörg 🚀", email: "recipient@example.test" }] });
   const raw = Buffer.from([...drafts.values()][0].message.raw, "base64url");
   expect(headerValues(raw, "to").flatMap(parseAddressList).map((e) => e.address)).toEqual(["recipient@example.test"]);
+});
+it("sends the User-Agent and Autocrypt headers Ltt.rs sets on a draft #84", async () => {
+  const { mail, request, messages } = await setup();
+  const keydata = crypto.randomBytes(2400).toString("base64");
+  const r = await request([
+    [
+      "Email/set",
+      {
+        accountId: mail.accountId,
+        create: {
+          e0: {
+            ...draftInput(),
+            "header:User-Agent:asText": "Ltt.rs 0.4.2 (Gerät)",
+            "header:Autocrypt:asText:all": [
+              `addr=${email}; prefer-encrypt=mutual; keydata=${keydata}`,
+              `addr=${email}; keydata=c2Vjb25k`,
+            ],
+            "header:Disposition-Notification-To:asText": email,
+          },
+        },
+      },
+      "0",
+    ],
+    [
+      "EmailSubmission/set",
+      { accountId: mail.accountId, create: { es0: { emailId: "#e0", identityId: "gi_" + mail.accountId } } },
+      "1",
+    ],
+  ]);
+  expect((r.methodResponses[1]![1] as any).created?.es0?.undoStatus).toBe("final");
+  const sent = [...messages.values()].find((m) => m.labelIds.includes("SENT"));
+  const raw = Buffer.from(sent.raw, "base64url");
+  const parsed = await simpleParser(raw);
+  expect(asText(parseHeaderBlock(raw), "User-Agent")).toBe("Ltt.rs 0.4.2 (Gerät)");
+  expect(parsed.headers.get("disposition-notification-to")).toMatchObject({ value: [{ address: email }] });
+  const autocrypt = headerValues(raw, "autocrypt").map((v) => v.replace(/\r\n/g, ""));
+  expect(autocrypt).toHaveLength(2);
+  expect(autocrypt[0]!.split("keydata=")[1]!.replace(/\s/g, "")).toBe(keydata);
+  expect(autocrypt[1]!.trim()).toBe(`addr=${email}; keydata=c2Vjb25k`);
+  for (const l of raw.toString("latin1").split("\r\n")) expect(l.length).toBeLessThanOrEqual(998);
+});
+it.each([
+  { "header:X-Test:asText": "x\r\nBcc: injected@example.test" },
+  { "header:X-Test:asText": "x\nBcc: injected@example.test" },
+  { "header:X-Test:asText:all": ["fine", "x\r\nBcc: injected@example.test"] },
+  { "header:X-Test:asText:all": "not a list" },
+  { "header:X-Test:asText": ["a list"] },
+  { "header:Bcc:asText": "injected@example.test" },
+  { "header:subject:asText": "second subject" },
+  { "header:Content-Type:asText": "text/html" },
+  { "header:MIME-Version:asText": "1.0" },
+  { "header:X-Test": "raw form" },
+  { "header:X-Test:asRaw": " raw form" },
+  { "header:X Test:asText": "space in the name" },
+  { "header:X-Test:asText": "one", "header:x-test:asText:all": ["two"] },
+])("refuses header property %j on a draft #84", async (extra) => {
+  const { mail, mutate } = await setup();
+  const r = (await mail.methods()["Email/set"]!({
+    accountId: mail.accountId,
+    create: { d: { ...draftInput(), ...extra } },
+  })) as any;
+  expect(r.notCreated.d.type).toBe("invalidProperties");
+  expect(mutate).not.toHaveBeenCalled();
 });

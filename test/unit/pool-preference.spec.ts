@@ -41,6 +41,7 @@ import type { AppConfig } from "../../src/util/config.js";
 
 const account = { id: 1, slug: "test:u", kind: "gmail", vault: Buffer.alloc(0), cred_gen: 0 } as AccountRow;
 const store = {
+  getState: () => 0,
   getAccountById: (id: number) => ({ ...account, id }),
   noteCredentialRefusal: vi.fn(() => false),
   noteCredentialSuccess: vi.fn(),

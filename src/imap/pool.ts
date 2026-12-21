@@ -21,6 +21,16 @@ interface PoolEntry {
   // Logged in with credentials that are no longer the account's: closed as
   // soon as its borrower gives it back.
   retired?: boolean;
+  /**
+   * The account's email state when this session last synced its mailbox view.
+   * Dovecot shows a session mail added through another connection only once
+   * it syncs, so a connection lent after the state moved gets a NOOP first.
+   *
+   * The state moves on a write through the proxy and on what IDLE reports for
+   * INBOX. Mail the server files into another folder leaves it where it is:
+   * a connection with that folder selected syncs at the idle NOOP only.
+   */
+  emailState: number;
 }
 
 // Skip the sanity-NOOP if the connection was used within this window.
@@ -59,6 +69,16 @@ function openFolder(entry: PoolEntry): string | undefined {
 }
 
 // Connection roles per account:
+// A free connection is logged out once nobody has borrowed it for this long.
+// imapflow keeps a quiet socket in IDLE and servers never time those out, so
+// without a reaper every account that touched the proxy once keeps its whole
+// pool open for the day — on a shared server that is what fills the global
+// login-process limit. The first request after a pause pays one
+// TCP+TLS+LOGIN, the same price as after a dropped socket.
+const IDLE_MAX_MS = 5 * 60_000;
+const REAP_INTERVAL_MS = 60_000;
+
+// Two connection roles per account:
 //   - "interactive": JMAP method calls (the latency-sensitive path).
 //   - "bulk": blob downloads and thread-index scans — operations that can
 //     hold the socket for seconds. Splitting them keeps a 20 MB attachment
@@ -101,11 +121,16 @@ export class ImapPool {
   private dialLocks = new Map<number, Promise<void>>();
   // Pool keys with a connection being opened ahead of need (see warmAnother).
   private warming = new Set<string>();
+  private reaper: NodeJS.Timeout;
 
   constructor(
     private cfg: AppConfig,
     private store: Store,
-  ) {}
+  ) {
+    this.reaper = setInterval(() => this.reapIdle(), REAP_INTERVAL_MS);
+    // A pool with nothing in it must not keep the process alive.
+    this.reaper.unref();
+  }
 
   /**
    * Borrow a connection for the duration of `fn`. The connection returns to
@@ -212,9 +237,11 @@ export class ImapPool {
       const idleMs = Date.now() - entry.lastUsed;
       const unprobedMs = Date.now() - entry.lastProbe;
       entry.lastUsed = Date.now();
-      if (idleMs < NOOP_FRESHNESS_MS && unprobedMs < QUIET_PROBE_MS) return entry;
+      const emailState = this.store.getState(account.id, "email");
+      if (idleMs < NOOP_FRESHNESS_MS && unprobedMs < QUIET_PROBE_MS && entry.emailState === emailState) return entry;
       try {
         await entry.client.noop();
+        entry.emailState = emailState;
         entry.lastProbe = Date.now();
         return entry;
       } catch {
@@ -265,7 +292,8 @@ export class ImapPool {
       }
       if (current.cred_refusals > 0) this.store.noteCredentialSuccess(current.id);
       this.verified.add(account.id);
-      const entry: PoolEntry = trackTraffic({ client, lastUsed: Date.now(), lastProbe: Date.now(), busy: true });
+      const emailState = this.store.getState(account.id, "email");
+      const entry: PoolEntry = trackTraffic({ client, lastUsed: Date.now(), lastProbe: Date.now(), busy: true, emailState });
       this.attach(account, key, entry);
       return entry;
     } finally {
@@ -404,7 +432,7 @@ export class ImapPool {
       client.logout().catch(() => client.close());
       return;
     }
-    this.attach(account, key, trackTraffic({ client, lastUsed: Date.now(), lastProbe: Date.now(), busy: false }));
+    this.attach(account, key, trackTraffic({ client, lastUsed: Date.now(), lastProbe: Date.now(), busy: false, emailState: this.store.getState(account.id, "email") }));
     this.wake(key);
   }
 
@@ -426,6 +454,19 @@ export class ImapPool {
         this.dismiss(key, entry);
       }
       this.wake(key);
+    }
+  }
+
+  /** Log out every free connection that nobody has borrowed for IDLE_MAX_MS. */
+  reapIdle(): void {
+    const cutoff = Date.now() - IDLE_MAX_MS;
+    for (const [key, list] of this.entries) {
+      for (const entry of [...list]) {
+        if (entry.busy || entry.lastUsed > cutoff) continue;
+        // Out of the pool before the LOGOUT round-trip, so no caller can
+        // borrow a socket that is on its way out.
+        this.dismiss(key, entry);
+      }
     }
   }
 
@@ -453,7 +494,7 @@ export class ImapPool {
     clearTimeout(entry.idleTimer);
     entry.idleTimer = setTimeout(() => {
       if (entry.busy) return;
-      this.drop(key, entry);
+      this.dismiss(key, entry);
       this.wake(key);
     }, IDLE_RETIRE_MS);
     entry.idleTimer.unref();
@@ -481,6 +522,7 @@ export class ImapPool {
 
   async closeAll(): Promise<void> {
     this.closing = true;
+    clearInterval(this.reaper);
     // Logout emits close, which mutates the pool. Iterate a snapshot so no
     // socket is skipped when the array shrinks under the loop.
     const all = [...this.entries.values()].flat();

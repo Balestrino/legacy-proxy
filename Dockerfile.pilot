@@ -8,10 +8,10 @@ COPY test/unit ./test/unit
 COPY vitest.config.ts ./
 COPY webmail-plugin ./webmail-plugin
 RUN npm run build
-RUN npm test -- --maxWorkers=1 --minWorkers=1
+RUN npm test -- --maxWorkers=2
 RUN npm prune --omit=dev --no-audit --no-fund
 
-FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
+FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runtime
 WORKDIR /app
 ENV NODE_ENV=production DATA_DIR=/data PORT=8080
 # The run-time image needs node only. npm, corepack and yarn come with the base
@@ -23,7 +23,7 @@ RUN apk upgrade --no-cache \
            /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-* \
  && addgroup -S -g 10001 proxy && adduser -S -u 10001 -G proxy proxy \
  && mkdir /data && chown proxy:proxy /data
-COPY --from=build /app/package.json /app/package-lock.json ./
+COPY --from=build --chmod=644 /app/package.json /app/package-lock.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 USER 10001:10001

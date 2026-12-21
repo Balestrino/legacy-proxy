@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -228,16 +229,34 @@ CREATE TABLE IF NOT EXISTS upload (
 );
 
 -- One row per account: the editable Identity properties (signatures, display
--- name, replyTo). The base identity is always derived from the IMAP
+-- name, replyTo, bcc). The base identity is always derived from the IMAP
 -- credentials; this table carries only the bits the client may edit.
 CREATE TABLE IF NOT EXISTS identity_settings (
   account_id      INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
   display_name    TEXT,
   reply_to        TEXT, -- JSON array of {name?, email}
+  bcc             TEXT, -- JSON array of {name?, email}
   text_signature  TEXT,
   html_signature  TEXT,
   updated_at      INTEGER NOT NULL
 );
+
+-- Further sending identities the user created with Identity/set (RFC 8621
+-- §6.3), next to the one derived from the login. Whether the mail server lets
+-- the login send as the address is its decision at submission time.
+CREATE TABLE IF NOT EXISTS identity_extra (
+  id              TEXT    PRIMARY KEY,
+  account_id      INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  email           TEXT    NOT NULL,
+  display_name    TEXT,
+  reply_to        TEXT, -- JSON array of {name?, email}
+  bcc             TEXT, -- JSON array of {name?, email}
+  text_signature  TEXT,
+  html_signature  TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS identity_extra_account_idx ON identity_extra(account_id, created_at);
 
 -- sortOrder is opaque to IMAP and lives only on the JMAP side. We keep it as
 -- a side table so the main mailbox row stays in sync with what LIST returns.
@@ -246,6 +265,18 @@ CREATE TABLE IF NOT EXISTS mailbox_sort_order (
   mailbox_id INTEGER NOT NULL REFERENCES mailbox(id) ON DELETE CASCADE,
   sort_order INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account_id, mailbox_id)
+);
+
+-- SieveScript ids (RFC 9661 §2.1). ManageSieve knows a script by its name
+-- only, and a name can change while the id may not: each name seen gets an
+-- id here, RENAMESCRIPT carries it over, and a name gone from the server
+-- loses it.
+CREATE TABLE IF NOT EXISTS sieve_script (
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  name       TEXT    NOT NULL,
+  id         TEXT    NOT NULL,
+  PRIMARY KEY (account_id, name),
+  UNIQUE (account_id, id)
 );
 
 -- RFC 8620 §7.2 PushSubscription. We persist verified+unverified records so
@@ -305,6 +336,9 @@ const ADDED_COLUMNS: { table: string; column: string; definition: string }[] = [
   { table: "account", column: "cred_check_since", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "account", column: "cred_check_attempts", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "account", column: "cred_check_last", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "identity_settings", column: "bcc", definition: "TEXT" },
+  { table: "mailbox", column: "noselect", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "identity_extra", column: "bcc", definition: "TEXT" },
   // Gmail's own id of the message (X-GM-MSGID), the same in every folder the
   // message is filed under. NULL: not asked yet; '': asked, the server had none.
   { table: "email_cache", column: "gm_msgid", definition: "TEXT" },
@@ -650,6 +684,11 @@ export class Store {
     return this.prep(`SELECT * FROM account WHERE id = ?`).get(id) as AccountRow | undefined;
   }
 
+  /** Whether any provider's account signs in with this address (in any letter case). */
+  hasAccountForUsername(username: string): boolean {
+    return this.prep(`SELECT 1 FROM account WHERE lower(username) = lower(?) LIMIT 1`).get(username.trim()) !== undefined;
+  }
+
   // Persist changes with their counters in one transaction. Losing the
   // history at every restart forced otherwise current clients into full sync.
   private static readonly CHANGE_LOG_LIMIT = 1024;
@@ -751,28 +790,22 @@ export class Store {
 
   getIdentitySettings(accountId: number): IdentitySettings {
     const row = this.prep(
-        `SELECT display_name, reply_to, text_signature, html_signature FROM identity_settings WHERE account_id = ?`,
+        `SELECT display_name, reply_to, bcc, text_signature, html_signature FROM identity_settings WHERE account_id = ?`,
       )
       .get(accountId) as
       | {
           display_name: string | null;
           reply_to: string | null;
+          bcc: string | null;
           text_signature: string | null;
           html_signature: string | null;
         }
       | undefined;
-    if (!row) return { displayName: null, replyTo: null, textSignature: null, htmlSignature: null };
-    let replyTo: IdentitySettings["replyTo"] = null;
-    if (row.reply_to) {
-      try {
-        replyTo = JSON.parse(row.reply_to);
-      } catch {
-        replyTo = null;
-      }
-    }
+    if (!row) return { displayName: null, replyTo: null, bcc: null, textSignature: null, htmlSignature: null };
     return {
       displayName: row.display_name,
-      replyTo,
+      replyTo: parseAddressList(row.reply_to),
+      bcc: parseAddressList(row.bcc),
       textSignature: row.text_signature,
       htmlSignature: row.html_signature,
     };
@@ -1247,19 +1280,124 @@ export class Store {
       .run(row.account_id, row.mailbox_id, row.uidvalidity, row.uidnext, row.messages, row.scanned_at);
   }
 
-  putIdentitySettings(accountId: number, s: IdentitySettings): void {
-    const replyJson = s.replyTo ? JSON.stringify(s.replyTo) : null;
+  listExtraIdentities(accountId: number): ExtraIdentity[] {
+    const rows = this.prep(
+        `SELECT id, email, display_name, reply_to, bcc, text_signature, html_signature
+           FROM identity_extra WHERE account_id = ? ORDER BY created_at, id`,
+      )
+      .all(accountId) as {
+        id: string;
+        email: string;
+        display_name: string | null;
+        reply_to: string | null;
+        bcc: string | null;
+        text_signature: string | null;
+        html_signature: string | null;
+      }[];
+    return rows.map((r) => ({
+      id: r.id,
+      email: r.email,
+      displayName: r.display_name,
+      replyTo: parseAddressList(r.reply_to),
+      bcc: parseAddressList(r.bcc),
+      textSignature: r.text_signature,
+      htmlSignature: r.html_signature,
+    }));
+  }
+
+  putExtraIdentity(accountId: number, e: ExtraIdentity): void {
+    const now = Date.now();
     this.prep(
-        `INSERT INTO identity_settings(account_id, display_name, reply_to, text_signature, html_signature, updated_at)
-         VALUES(?,?,?,?,?,?)
-         ON CONFLICT(account_id) DO UPDATE SET
+        `INSERT INTO identity_extra(id, account_id, email, display_name, reply_to, bcc, text_signature, html_signature, created_at, updated_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET
            display_name = excluded.display_name,
            reply_to = excluded.reply_to,
+           bcc = excluded.bcc,
            text_signature = excluded.text_signature,
            html_signature = excluded.html_signature,
            updated_at = excluded.updated_at`,
       )
-      .run(accountId, s.displayName, replyJson, s.textSignature, s.htmlSignature, Date.now());
+      .run(
+        e.id,
+        accountId,
+        e.email,
+        e.displayName,
+        e.replyTo ? JSON.stringify(e.replyTo) : null,
+        e.bcc ? JSON.stringify(e.bcc) : null,
+        e.textSignature,
+        e.htmlSignature,
+        now,
+        now,
+      );
+  }
+
+  deleteExtraIdentity(accountId: number, id: string): boolean {
+    return this.prep(`DELETE FROM identity_extra WHERE account_id = ? AND id = ?`).run(accountId, id).changes > 0;
+  }
+
+  /**
+   * The id of each Sieve script `names` lists, a new one for a name not seen
+   * before. Names the server no longer has are forgotten.
+   */
+  sieveScriptIds(accountId: number, names: string[]): Map<string, string> {
+    return this.db.transaction(() => {
+      const rows = this.prep(`SELECT name, id FROM sieve_script WHERE account_id = ?`).all(accountId) as {
+        name: string;
+        id: string;
+      }[];
+      const known = new Map(rows.map((r) => [r.name, r.id]));
+      const wanted = new Set(names);
+      for (const name of known.keys()) {
+        if (!wanted.has(name)) this.prep(`DELETE FROM sieve_script WHERE account_id = ? AND name = ?`).run(accountId, name);
+      }
+      const out = new Map<string, string>();
+      for (const name of wanted) {
+        let id = known.get(name);
+        if (!id) {
+          id = `S${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+          this.prep(`INSERT INTO sieve_script(account_id, name, id) VALUES(?,?,?)`).run(accountId, name, id);
+        }
+        out.set(name, id);
+      }
+      return out;
+    })();
+  }
+
+  /**
+   * Keeps `id` with the script renamed to `to`, whatever was recorded for
+   * either name in between.
+   */
+  renameSieveScript(accountId: number, id: string, to: string): void {
+    this.db.transaction(() => {
+      this.prep(`DELETE FROM sieve_script WHERE account_id = ? AND (name = ? OR id = ?)`).run(accountId, to, id);
+      this.prep(`INSERT INTO sieve_script(account_id, name, id) VALUES(?,?,?)`).run(accountId, to, id);
+    })();
+  }
+
+  /** The name of the script an id was given to, or null. */
+  sieveScriptName(accountId: number, id: string): string | null {
+    const row = this.prep(`SELECT name FROM sieve_script WHERE account_id = ? AND id = ?`).get(accountId, id) as
+      | { name: string }
+      | undefined;
+    return row?.name ?? null;
+  }
+
+  putIdentitySettings(accountId: number, s: IdentitySettings): void {
+    const replyJson = s.replyTo ? JSON.stringify(s.replyTo) : null;
+    const bccJson = s.bcc ? JSON.stringify(s.bcc) : null;
+    this.prep(
+        `INSERT INTO identity_settings(account_id, display_name, reply_to, bcc, text_signature, html_signature, updated_at)
+         VALUES(?,?,?,?,?,?,?)
+         ON CONFLICT(account_id) DO UPDATE SET
+           display_name = excluded.display_name,
+           reply_to = excluded.reply_to,
+           bcc = excluded.bcc,
+           text_signature = excluded.text_signature,
+           html_signature = excluded.html_signature,
+           updated_at = excluded.updated_at`,
+      )
+      .run(accountId, s.displayName, replyJson, bccJson, s.textSignature, s.htmlSignature, Date.now());
   }
 }
 
@@ -1371,9 +1509,25 @@ function rowToPushSub(r: PushRowRaw): PushSubscriptionRow {
   };
 }
 
+export interface ExtraIdentity extends IdentitySettings {
+  id: string;
+  email: string;
+}
+
+/** A reply_to or bcc column: a JSON array of addresses, null when empty or unreadable. */
+function parseAddressList(json: string | null): IdentitySettings["replyTo"] {
+  if (!json) return null;
+  try {
+    return JSON.parse(json);
+  } catch {
+    return null;
+  }
+}
+
 export interface IdentitySettings {
   displayName: string | null;
   replyTo: { name?: string | null; email: string }[] | null;
+  bcc: { name?: string | null; email: string }[] | null;
   textSignature: string | null;
   htmlSignature: string | null;
 }

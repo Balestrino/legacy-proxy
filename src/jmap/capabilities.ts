@@ -1,4 +1,5 @@
 import type { AppConfig } from "../util/config.js";
+import { MAX_SCRIPT_BYTES, MAX_SCRIPT_NAME_BYTES, type SieveServerCapabilities } from "../sieve/client.js";
 
 export const CORE_CAPABILITY = "urn:ietf:params:jmap:core";
 export const MAIL_CAPABILITY = "urn:ietf:params:jmap:mail";
@@ -6,7 +7,10 @@ export const SUBMISSION_CAPABILITY = "urn:ietf:params:jmap:submission";
 export const VACATION_CAPABILITY = "urn:ietf:params:jmap:vacationresponse";
 export const WS_CAPABILITY = "urn:ietf:params:jmap:websocket";
 export const SIEVE_CAPABILITY = "urn:bulwark:params:jmap:sieve";
+/** JMAP for Sieve Scripts, RFC 9661. */
+export const SIEVE_SCRIPTS_CAPABILITY = "urn:ietf:params:jmap:sieve";
 export const CONTACTS_CAPABILITY = "urn:ietf:params:jmap:contacts";
+export const CALENDARS_CAPABILITY = "urn:ietf:params:jmap:calendars";
 /**
  * Keyword enumeration: `Keyword/get` lists every keyword in the account with
  * its counts, so a client need not walk the whole mailbox to find out which
@@ -32,7 +36,9 @@ export const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set([
   SUBMISSION_CAPABILITY,
   VACATION_CAPABILITY,
   SIEVE_CAPABILITY,
+  SIEVE_SCRIPTS_CAPABILITY,
   CONTACTS_CAPABILITY,
+  CALENDARS_CAPABILITY,
   KEYWORDS_CAPABILITY,
   EMAIL_PUSH_CAPABILITY,
 ]);
@@ -50,6 +56,9 @@ export function coreCapabilityProps(cfg: AppConfig) {
   };
 }
 
+/** Announced as maxSizeAttachmentsPerEmail and enforced by Email/set create. */
+export const MAX_SIZE_ATTACHMENTS_PER_EMAIL = 50_000_000;
+
 export function mailCapabilityProps() {
   return {
     // IMAP messages live in exactly one mailbox; expose the cap as 1 so
@@ -57,7 +66,7 @@ export function mailCapabilityProps() {
     maxMailboxesPerEmail: 1,
     maxMailboxDepth: null,
     maxSizeMailboxName: 490,
-    maxSizeAttachmentsPerEmail: 50_000_000,
+    maxSizeAttachmentsPerEmail: MAX_SIZE_ATTACHMENTS_PER_EMAIL,
     // Without IMAP SORT, only UID-order (≈ receivedAt) is cheap. The other
     // properties would require fetching headers for every match before
     // sorting; refuse them up front so clients don't pick something we'll
@@ -71,6 +80,35 @@ export function submissionCapabilityProps() {
   return {
     maxDelayedSend: 0,
     submissionExtensions: {},
+  };
+}
+
+export function calendarsCapabilityProps() {
+  // CalDAV resources live in exactly one collection. Calendars are created
+  // with MKCALENDAR (Calendar/set).
+  return { maxCalendarsPerEvent: 1, mayCreateCalendar: true };
+}
+
+/** RFC 9661 §1.2.1, session level. */
+export function sieveScriptsCapabilityProps(server: SieveServerCapabilities) {
+  return { implementation: server.implementation ?? "legacy-proxy" };
+}
+
+/**
+ * RFC 9661 §1.2.1, account level, from what the ManageSieve server announced.
+ * How many scripts it keeps is its own setting, which it does not announce:
+ * a create over it is refused as overQuota.
+ */
+export function sieveScriptsAccountCapabilityProps(server: SieveServerCapabilities) {
+  return {
+    maxSizeScriptName: MAX_SCRIPT_NAME_BYTES,
+    // The largest script the proxy reads back; the server may keep less.
+    maxSizeScript: MAX_SCRIPT_BYTES,
+    maxNumberScripts: null,
+    maxNumberRedirects: server.maxRedirects,
+    sieveExtensions: server.extensions,
+    notificationMethods: server.notify.length ? server.notify : null,
+    externalLists: null,
   };
 }
 

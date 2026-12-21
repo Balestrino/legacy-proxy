@@ -166,6 +166,29 @@ it("maps labels, charset, immutable part blobs, truncation and attachments", asy
   });
   expect(get).toHaveBeenCalledTimes(1);
 });
+it("reads a text part Gmail already converted to UTF-8 despite its Latin-1 header", async () => {
+  // The full format returns text parts as UTF-8 and keeps the original Content-Type.
+  const converted = {
+    ...message,
+    payload: {
+      ...message.payload,
+      parts: [
+        {
+          ...message.payload.parts[0],
+          body: { data: Buffer.from("dafür", "utf8").toString("base64url"), size: 6 },
+        },
+        message.payload.parts[1],
+      ],
+    },
+  };
+  const get = vi.fn(async (p: any) => Buffer.from(p.body.data, "base64url"));
+  const result = await mapMessage(converted, { fetchTextBodyValues: true }, get);
+  expect(result).toMatchObject({
+    bodyValues: {
+      "0": { value: "dafür", isTruncated: false, isEncodingProblem: false },
+    },
+  });
+});
 it("downloads attachment bytes and scopes cache entries by account", async () => {
   const { mail, store, get } = setup();
   expect((await mail.download(blobId("a", "1"))).body.toString()).toBe("PDF");
@@ -174,6 +197,34 @@ it("downloads attachment bytes and scopes cache entries by account", async () =>
     get.mock.calls.filter((c) => c[0].includes("attachments")),
   ).toHaveLength(1);
   expect(store.cached("other@gmail.com", "profile")).toBeNull();
+});
+/** A copy of `message` whose text part carries these bytes under the same Latin-1 header. */
+function withTextBytes(bytes: Buffer) {
+  return {
+    ...message,
+    payload: {
+      ...message.payload,
+      parts: [
+        {
+          ...message.payload.parts[0],
+          body: { data: bytes.toString("base64url"), size: bytes.length },
+        },
+        message.payload.parts[1],
+      ],
+    },
+  };
+}
+const textPart = async (m: ReturnType<typeof withTextBytes>) =>
+  ((await mapMessage(m, {}, async () => Buffer.alloc(0))).bodyStructure as any).subParts[0];
+it("reports UTF-8 for a text part Gmail already converted, despite its Latin-1 header", async () => {
+  // The full format returns text parts as UTF-8 and keeps the original Content-Type;
+  // the part's blob serves those same bytes.
+  const part = await textPart(withTextBytes(Buffer.from("dafür", "utf8")));
+  expect(part.charset).toBe("utf-8");
+});
+it("keeps the declared charset when the bytes are in it", async () => {
+  expect((await textPart(withTextBytes(Buffer.from([99, 97, 102, 233])))).charset).toBe("iso-8859-1");
+  expect((await textPart(withTextBytes(Buffer.from("cafe", "ascii")))).charset).toBe("iso-8859-1");
 });
 it("rejects other accounts and writes, invalidates mailbox state on label changes", async () => {
   const { mail, store } = setup();
@@ -441,10 +492,93 @@ it("lists a folder page by label id instead of a label-name search", async () =>
   const listing = get.mock.calls.find((c) => c[0] === "messages")!;
   expect(listing[2]).toMatchObject({
     labelIds: "Label_1",
-    includeSpamTrash: "true",
+    includeSpamTrash: "false",
   });
   expect(listing[2]).not.toHaveProperty("q");
   expect(get.mock.calls.some((c) => c[0] === "labels")).toBe(false);
+});
+it("lists Trash itself with its trashed messages", async () => {
+  const { mail, store, get } = setup();
+  store.cache(
+    email,
+    "label:TRASH:g123",
+    { id: "TRASH", name: "TRASH", type: "system", messagesTotal: 2 },
+    60_000,
+  );
+  await mail.methods()["Email/query"]!({
+    accountId: mail.accountId,
+    filter: { inMailbox: "l_TRASH" },
+    limit: 2,
+    calculateTotal: true,
+  });
+  const listing = get.mock.calls.find((c) => c[0] === "messages")!;
+  expect(listing[2]).toMatchObject({ labelIds: "TRASH", includeSpamTrash: "true" });
+});
+it("searches a folder other than Trash and Spam without them, as its listing does", async () => {
+  const { mail, get } = setup();
+  const fixture = get.getMockImplementation()!;
+  get.mockImplementation(async (resource: string, cost: number, params: any = {}) =>
+    resource === "labels"
+      ? {
+          labels: [
+            ...labels,
+            { id: "DRAFT", name: "DRAFT", type: "system" },
+            { id: "TRASH", name: "TRASH", type: "system" },
+          ],
+        }
+      : fixture(resource, cost, params),
+  );
+  const search = async (filter: unknown, isAscending = false) => {
+    const before = get.mock.calls.length;
+    await mail.methods()["Email/query"]!({
+      accountId: mail.accountId,
+      filter,
+      sort: [{ property: "receivedAt", isAscending }],
+    });
+    return get.mock.calls.slice(before).find((c) => c[0] === "messages")![2];
+  };
+  // A draft moved to Trash keeps its DRAFT label for 30 days.
+  expect(
+    await search({
+      operator: "AND",
+      conditions: [{ inMailbox: "l_DRAFT" }, { text: "offer" }],
+    }),
+  ).toMatchObject({ q: '(in:drafts) ("offer")', includeSpamTrash: "false" });
+  expect(await search({ inMailbox: "l_DRAFT" }, true)).toMatchObject({
+    q: "in:drafts",
+    includeSpamTrash: "false",
+  });
+  expect(await search({ inMailbox: "l_TRASH", text: "offer" })).toMatchObject({
+    includeSpamTrash: "true",
+  });
+  expect(await search({ text: "offer" })).toMatchObject({
+    includeSpamTrash: "true",
+  });
+});
+it("searches drafts by keyword without Trash and Spam, as the Drafts folder does #86", async () => {
+  const { mail, get } = setup();
+  const fixture = get.getMockImplementation()!;
+  get.mockImplementation(async (resource: string, cost: number, params: any = {}) =>
+    resource === "labels"
+      ? { labels: [...labels, { id: "TRASH", name: "TRASH", type: "system" }] }
+      : fixture(resource, cost, params),
+  );
+  const search = async (filter: unknown) => {
+    const before = get.mock.calls.length;
+    await mail.methods()["Email/query"]!({ accountId: mail.accountId, filter });
+    return get.mock.calls.slice(before).find((c) => c[0] === "messages")![2];
+  };
+  // The webmail finds the drafts behind a conversation's Draft marker this way.
+  expect(await search({ hasKeyword: "$draft" })).toMatchObject({
+    q: "in:drafts",
+    includeSpamTrash: "false",
+  });
+  expect(
+    await search({
+      operator: "AND",
+      conditions: [{ hasKeyword: "$draft" }, { inMailbox: "l_TRASH" }],
+    }),
+  ).toMatchObject({ includeSpamTrash: "true" });
 });
 it("treats unmapped client keywords as absent", () => {
   expect(gmailFilter({ hasKeyword: "label/custom.tag" }, labels)).toBe(
@@ -701,4 +835,54 @@ it("answers unread-in-folder queries from the label counters instead of scanning
     expect(call[2].labelIds).toEqual(["INBOX", "UNREAD"]);
     expect(call[2].q).toBeUndefined();
   }
+});
+
+it("pages read-in-folder queries through the label instead of enumerating every read message", async () => {
+  const f = await setup();
+  const before = f.get.mock.calls.length;
+  const r = (await f.mail.methods()["Email/query"]!({
+    accountId: f.mail.accountId,
+    filter: {
+      operator: "AND",
+      conditions: [{ inMailbox: "l_INBOX" }, { hasKeyword: "$seen" }],
+    },
+    sort: [{ property: "receivedAt", isAscending: false }],
+    limit: 1,
+    calculateTotal: true,
+  })) as { ids: string[]; total: number };
+  const inbox = (await f.mail.labelDetail("INBOX"))!;
+  // Total minus unread, off the Inbox label's own counters.
+  expect(r.total).toBe(inbox.messagesTotal! - inbox.messagesUnread!);
+  expect(r.ids.length).toBeLessThanOrEqual(1);
+  const listed = f.get.mock.calls
+    .slice(before)
+    .filter((c) => c[0] === "messages");
+  expect(listed.length).toBe(r.total > 0 ? 1 : 0);
+  // One page of the label narrowed to read mail, sized to what was asked.
+  for (const call of listed) {
+    expect(call[2].labelIds).toBe("INBOX");
+    expect(call[2].q).toBe("is:read");
+    expect(call[2].maxResults).toBe("1");
+  }
+});
+
+it("lists what arrived in a folder since a date without reading a counter per label, and still refuses a mailbox the account does not have", async () => {
+  const f = await setup();
+  await f.mail.state();
+  const query = (inMailbox: string) =>
+    f.mail.methods()["Email/query"]!({
+      accountId: f.mail.accountId,
+      filter: { inMailbox, after: "2026-11-12T00:00:00Z" },
+      limit: 100,
+    });
+  const before = f.get.mock.calls.length;
+  await query("l_INBOX");
+  const calls = f.get.mock.calls.slice(before);
+  const listed = calls.filter((c) => c[0] === "messages");
+  expect(listed.length).toBeGreaterThan(0);
+  for (const call of listed) expect(call[2].q).toBe("in:inbox after:1794441600");
+  // The label names come from the one listing call; no label is read for
+  // its counters. A push preview asks this on every notification.
+  expect(calls.filter((c) => String(c[0]).startsWith("labels/"))).toEqual([]);
+  await expect(query("l_Label_gone")).rejects.toMatchObject({ type: "invalidArguments" });
 });

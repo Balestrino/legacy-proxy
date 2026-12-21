@@ -64,8 +64,10 @@ import type { AppConfig } from "../../src/util/config.js";
 const account = { id: 1, slug: "test:u", kind: "test", vault: Buffer.alloc(0), cred_gen: 0 } as AccountRow;
 const cfg = { vaultKey: Buffer.alloc(32) } as AppConfig;
 // The pool reads the account's row as it is now before it dials.
+let emailState = 0;
 let rows: Record<number, AccountRow> = {};
 const store = {
+  getState: () => emailState,
   getAccountById: (id: number) => rows[id] ?? { ...account, id },
   noteCredentialRefusal: vi.fn(() => false),
   noteCredentialSuccess: vi.fn(),
@@ -80,6 +82,7 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
 
 beforeEach(() => {
   opened.length = 0;
+  emailState = 0;
   rows = {};
   vi.mocked(store.noteCredentialRefusal).mockClear();
 });
@@ -144,6 +147,20 @@ describe("ImapPool", () => {
 
     expect(a.client).not.toBe(b.client);
     expect(opened).toHaveLength(2);
+  });
+
+  it("syncs a reused connection with NOOP only once the email state moved", async () => {
+    const pool = makePool();
+    (await pool.acquire(account, "interactive")).release();
+    (await pool.acquire(account, "interactive")).release();
+    expect(opened[0]!.noopCalls).toBe(0);
+
+    emailState = 1;
+    (await pool.acquire(account, "interactive")).release();
+    expect(opened[0]!.noopCalls).toBe(1);
+    (await pool.acquire(account, "interactive")).release();
+    expect(opened[0]!.noopCalls).toBe(1);
+    expect(opened).toHaveLength(1);
   });
 
   it("reuses a released connection rather than dialing another", async () => {
@@ -449,6 +466,78 @@ describe("ImapPool", () => {
       fresh.release();
     } finally {
       await pool.closeAll();
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("ImapPool under a burst", () => {
+  it("counts a dial in flight against an adopted probe", async () => {
+    const pool = makePool();
+    const dials = Promise.all([
+      pool.acquire(account, "interactive"),
+      pool.acquire(account, "interactive"),
+      pool.acquire(account, "interactive"),
+    ]);
+    const probe = new FakeClient();
+    pool.adopt(account, probe as never);
+    await dials;
+    await settle();
+
+    expect(opened).toHaveLength(3);
+    expect(probe.loggedOut).toBe(true);
+  });
+});
+
+describe("ImapPool idle reaper", () => {
+  it("logs out a free connection left alone past the idle limit", async () => {
+    vi.useFakeTimers();
+    try {
+      const pool = makePool();
+      const a = await pool.acquire(account, "interactive");
+      a.release();
+
+      vi.advanceTimersByTime(44_000);
+      pool.reapIdle();
+      expect((a.client as unknown as FakeClient).loggedOut).toBe(false);
+
+      vi.advanceTimersByTime(2 * 60_000);
+      pool.reapIdle();
+      expect((a.client as unknown as FakeClient).loggedOut).toBe(true);
+
+      // Gone from the pool: the next borrower dials afresh.
+      const b = await pool.acquire(account, "interactive");
+      expect(b.client).not.toBe(a.client);
+      expect(opened).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves a borrowed connection alone however old it is", async () => {
+    vi.useFakeTimers();
+    try {
+      const pool = makePool();
+      const a = await pool.acquire(account, "interactive");
+
+      vi.advanceTimersByTime(60 * 60_000);
+      pool.reapIdle();
+      expect((a.client as unknown as FakeClient).loggedOut).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("runs on its own timer", async () => {
+    vi.useFakeTimers();
+    try {
+      const pool = makePool();
+      const a = await pool.acquire(account, "interactive");
+      a.release();
+
+      vi.advanceTimersByTime(7 * 60_000);
+      expect((a.client as unknown as FakeClient).loggedOut).toBe(true);
+    } finally {
       vi.useRealTimers();
     }
   });

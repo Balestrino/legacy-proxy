@@ -11,6 +11,7 @@
 
 import { domainToASCII } from "node:url";
 import MimeNode from "nodemailer/lib/mime-node/index.js";
+import * as mimeFuncs from "nodemailer/lib/mime-funcs/index.js";
 import { JmapError } from "../jmap/errors.js";
 
 // Whitespace, control characters and everything an address parser reads as
@@ -295,6 +296,39 @@ export interface JmapEmailCreate {
   headers?: { name: string; value: string }[] | null;
 }
 
+// Headers buildRfc822 writes itself from the JMAP properties, or that belong
+// to the MIME structure. A verbatim header with one of these names is
+// dropped.
+const RESERVED_HEADERS = new Set([
+  "from",
+  "sender",
+  "to",
+  "cc",
+  "bcc",
+  "reply-to",
+  "subject",
+  "date",
+  "message-id",
+  "in-reply-to",
+  "references",
+  "mime-version",
+]);
+// RFC 5322 §3.6.8 field-name: printable US-ASCII except colon.
+const HEADER_NAME = /^[!-9;-~]+$/;
+
+export function isReservedHeader(name: string): boolean {
+  const lower = name.replace(/[\s\x00-\x20\x7f:]/g, "").toLowerCase();
+  return RESERVED_HEADERS.has(lower) || lower.startsWith("content-");
+}
+
+// A header line may not be longer than 998 characters (RFC 5322 §2.1.1),
+// and MimeNode folds only at whitespace. A run without whitespace that long,
+// such as Autocrypt keydata, gets a space every 76 characters so the line can
+// fold there; Autocrypt readers drop whitespace in keydata.
+function foldLongRuns(value: string): string {
+  return value.replace(/\S{900,}/g, (run) => run.match(/.{1,76}/g)!.join(" "));
+}
+
 // The JMAP address properties and the header each one is written to.
 const ADDRESS_FIELDS = [
   ["from", "From"],
@@ -365,6 +399,42 @@ function checkedAddresses(property: string, list: unknown): CheckedAddress[] {
   return out;
 }
 
+/** A recipient still being typed (`bob`, `Bob Smith`, `jane@`): see draftAddressHeader. */
+function isDraftEntry(a: CheckedAddress): boolean {
+  return !a.mailbox;
+}
+
+/** The MimeNode internals draftAddressHeader formats mailboxes and names with. */
+interface AddressFormatter {
+  _convertAddresses(addresses: { name: string; address: string }[]): string;
+  _encodeAddressName(name: string): string;
+}
+
+/**
+ * One folded address header line ("To: ...\r\n") for a list that holds draft
+ * text. nodemailer 7 and later rewrite a local part that is neither a dot-atom
+ * nor a quoted-string as a quoted-string: `@corp.example` goes out as
+ * `<""@corp.example>`, a mailbox, which verifyAddressHeaders rightly refuses,
+ * and `Bob Smith` as `<"Bob Smith">`. They also drop a prepared value for an
+ * address header. So the line is written here and put in front of the built
+ * header block. Each mailbox is still formatted by MimeNode itself (domain
+ * lower-cased and punycoded, name encoded); draft text is written as given (in
+ * angle brackets when it holds a space), which NOT_DRAFT_TEXT has already
+ * limited to characters with no address syntax, and the read-back checks the
+ * result like any other address header.
+ */
+function draftAddressHeader(node: unknown, header: string, list: CheckedAddress[]): string {
+  const fmt = node as AddressFormatter;
+  const value = list
+    .map((a) => {
+      if (!isDraftEntry(a)) return fmt._convertAddresses([{ name: a.name, address: a.address }]);
+      if (a.name) return `${fmt._encodeAddressName(a.name)} <${a.address}>`;
+      return /\s/u.test(a.address) ? `<${a.address}>` : a.address;
+    })
+    .join(", ");
+  return `${mimeFuncs.foldLines(`${header}: ${value}`)}\r\n`;
+}
+
 /** The same mailbox: the local part exactly, the domain without regard to case or IDN form. */
 function sameMailbox(a: string, b: string): boolean {
   const split = (s: string): [string, string] => {
@@ -409,23 +479,79 @@ function verifyAddressHeaders(message: Buffer, given: Map<string, CheckedAddress
 }
 
 /**
- * nodemailer 10 normalises what it is given as an address: an empty local part
- * or one with a space is quoted, so "@corp.example" would be written as
- * ""@corp.example and "Bob Smith" as "Bob Smith" with the quotes. A recipient
- * still being typed has to stay the text it is, so on this node those entries
- * skip the normalisation (checkedAddresses already refused every character
- * address syntax gives meaning to). verifyAddressHeaders still reads every
- * header back and refuses the create if anything else came out.
+ * A MimeNode that never reads a file or fetches a URL. nodemailer fills a part
+ * whose content is an object with `path` or `href` from that file or URL; the
+ * flags are per node, so every node built here gets them.
  */
-function keepDraftText(root: MimeNode, addresses: Map<string, CheckedAddress[]>): void {
-  const text = new Set<string>();
-  for (const list of addresses.values()) {
-    for (const a of list) if (!a.mailbox) text.add(a.address);
+function newNode(contentType: string, hostname: string): MimeNode {
+  return new MimeNode(contentType, { hostname, disableFileAccess: true, disableUrlAccess: true });
+}
+
+const invalid = (property: string, what: string) =>
+  new JmapError("invalidProperties", `${property} ${what}`, { properties: [property] });
+
+const isObject = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
+
+function checkOptionalString(property: string, x: unknown): void {
+  if (x != null && typeof x !== "string") throw invalid(property, "must be a string");
+}
+
+function checkStringList(property: string, x: unknown): void {
+  if (x == null) return;
+  if (!Array.isArray(x) || x.some((v) => typeof v !== "string")) throw invalid(property, "must be a list of strings");
+}
+
+function checkPart(property: string, part: unknown): void {
+  if (!isObject(part)) throw invalid(property, "must hold body part objects");
+  for (const key of ["type", "partId", "blobId", "name", "disposition", "cid", "charset"]) {
+    if (part[key] != null && typeof part[key] !== "string") throw invalid(property, `has a part whose ${key} is not a string`);
   }
-  const node = root as unknown as { _normalizeAddress?: (address: string) => string };
-  if (text.size === 0 || typeof node._normalizeAddress !== "function") return;
-  const normalize = node._normalizeAddress.bind(root);
-  node._normalizeAddress = (address: string) => (text.has(address) ? address : normalize(address));
+  if (part.subParts == null) return;
+  if (!Array.isArray(part.subParts)) throw invalid(property, "has a part whose subParts is not a list");
+  for (const child of part.subParts) checkPart(property, child);
+}
+
+function checkPartList(property: string, x: unknown): void {
+  if (x == null) return;
+  if (!Array.isArray(x)) throw invalid(property, "must be a list of body parts");
+  for (const part of x) checkPart(property, part);
+}
+
+/**
+ * Checks the type of every property buildRfc822 reads, before any of it
+ * reaches MimeNode. nodemailer takes objects in places where JMAP has
+ * strings: an object as a part's content is read from a file or URL, and an
+ * object as a header value can write raw header lines. The address
+ * properties are checked by checkedAddresses.
+ */
+export function checkEmailCreate(create: unknown): asserts create is JmapEmailCreate {
+  if (!isObject(create)) throw new JmapError("invalidProperties", "an Email create must be an object");
+  if (create.bodyStructure != null) checkPart("bodyStructure", create.bodyStructure);
+  checkPartList("textBody", create.textBody);
+  checkPartList("htmlBody", create.htmlBody);
+  checkPartList("attachments", create.attachments);
+  if (create.bodyValues != null) {
+    if (!isObject(create.bodyValues)) throw invalid("bodyValues", "must be an object");
+    for (const value of Object.values(create.bodyValues)) {
+      if (!isObject(value) || typeof value.value !== "string") throw invalid("bodyValues", "must map each partId to a value that is a string");
+    }
+  }
+  checkOptionalString("subject", create.subject);
+  checkOptionalString("sentAt", create.sentAt);
+  checkStringList("messageId", create.messageId);
+  checkStringList("inReplyTo", create.inReplyTo);
+  checkStringList("references", create.references);
+  if (create.headers != null) {
+    if (!Array.isArray(create.headers) || create.headers.some((h) => !isObject(h) || typeof h.name !== "string" || typeof h.value !== "string")) {
+      throw invalid("headers", "must be a list of name and value strings");
+    }
+    for (const h of create.headers as { name: string; value: string }[]) {
+      const name = h.name.trim();
+      if (name && !HEADER_NAME.test(name)) {
+        throw invalid("headers", "must use valid header field names");
+      }
+    }
+  }
 }
 
 // Walk a bodyStructure tree into a nodemailer MimeNode. Multipart parts
@@ -439,7 +565,7 @@ function nodeFromBodyStructure(
 ): MimeNode {
   const type = part.type ?? "text/plain";
   if (type.toLowerCase().startsWith("multipart/")) {
-    const node = new MimeNode(type, { hostname });
+    const node = newNode(type, hostname);
     for (const child of part.subParts ?? []) {
       node.appendChild(nodeFromBodyStructure(child, bodyValues, getBlob, hostname));
     }
@@ -457,11 +583,14 @@ function nodeFromBodyStructure(
   if (type.toLowerCase().startsWith("text/")) {
     contentType = `${type}; charset=${part.charset ?? "utf-8"}`;
   }
-  const node = new MimeNode(contentType, { hostname });
+  const node = newNode(contentType, hostname);
   for (const [k, v] of Object.entries(headers)) node.setHeader(k, v);
 
-  if (part.partId && bodyValues?.[part.partId]?.value !== undefined) {
-    node.setContent(bodyValues[part.partId]!.value!);
+  const value = part.partId ? bodyValues?.[part.partId]?.value : undefined;
+  if (value !== undefined) {
+    // Only text: nodemailer reads an object with a path or href from that file or URL.
+    if (typeof value !== "string") throw invalid("bodyValues", "must map each partId to a value that is a string");
+    node.setContent(value);
   } else if (part.blobId) {
     const blob = getBlob(part.blobId);
     // An empty part would go out as a blank file or a broken inline image;
@@ -508,7 +637,7 @@ function wrapAttachments(
   let root = body;
   for (const [type, parts] of [["multipart/related", related], ["multipart/mixed", mixed]] as const) {
     if (!parts.length) continue;
-    const wrapper = new MimeNode(type, { hostname });
+    const wrapper = newNode(type, hostname);
     wrapper.appendChild(root);
     for (const p of parts) {
       wrapper.appendChild(nodeFromBodyStructure({ ...p, disposition: p.disposition ?? "attachment" }, null, getBlob, hostname));
@@ -531,7 +660,8 @@ export async function buildRfc822(
   getBlob: BlobLookup = () => null,
   keepBcc = false,
 ): Promise<Buffer> {
-  // Every address is checked before MimeNode sees any of it.
+  // Every property is checked before MimeNode sees any of it.
+  checkEmailCreate(create);
   const addresses = new Map<string, CheckedAddress[]>();
   for (const [property] of ADDRESS_FIELDS) addresses.set(property, checkedAddresses(property, create[property]));
 
@@ -546,14 +676,14 @@ export async function buildRfc822(
     const text = resolveBody(create.textBody, create.bodyValues);
     const html = resolveBody(create.htmlBody, create.bodyValues);
     if (text && html) {
-      root = new MimeNode("multipart/alternative", { hostname });
-      root.createChild("text/plain; charset=utf-8").setContent(text);
-      root.createChild("text/html; charset=utf-8").setContent(html);
+      root = newNode("multipart/alternative", hostname);
+      root.appendChild(newNode("text/plain; charset=utf-8", hostname)).setContent(text);
+      root.appendChild(newNode("text/html; charset=utf-8", hostname)).setContent(html);
     } else if (html) {
-      root = new MimeNode("text/html; charset=utf-8", { hostname });
+      root = newNode("text/html; charset=utf-8", hostname);
       root.setContent(html);
     } else {
-      root = new MimeNode("text/plain; charset=utf-8", { hostname });
+      root = newNode("text/plain; charset=utf-8", hostname);
       root.setContent(text ?? "");
     }
     root = wrapAttachments(root, create.attachments ?? [], html !== null, getBlob, hostname);
@@ -567,10 +697,16 @@ export async function buildRfc822(
   // space), and encodes the name, without parsing anything again. (The type
   // package declares strings only; MimeNode takes {name, address} objects for
   // address headers.)
-  keepDraftText(root, addresses);
+  // A list holding draft text is written after the build instead (see
+  // draftAddressHeader): nodemailer 7 and later rewrite such text as a
+  // mailbox or a quoted string, and refuse a prepared value for an address
+  // header.
+  const draftHeaders: string[] = [];
   for (const [property, header] of ADDRESS_FIELDS) {
     const list = addresses.get(property)!;
-    if (list.length) root.setHeader(header, list.map((a) => ({ name: a.name, address: a.address })) as unknown as string[]);
+    if (!list.length) continue;
+    if (list.some(isDraftEntry)) draftHeaders.push(draftAddressHeader(root, header, list));
+    else root.setHeader(header, list.map((a) => ({ name: a.name, address: a.address })) as unknown as string[]);
   }
   if (create.subject) root.setHeader("Subject", create.subject);
 
@@ -588,27 +724,11 @@ export async function buildRfc822(
   }
 
   // Verbatim headers (e.g. List-* additions). Skip headers we already set
-  // so the explicit JMAP fields win.
-  const reserved = new Set([
-    "from",
-    "sender",
-    "to",
-    "cc",
-    "bcc",
-    "reply-to",
-    "subject",
-    "date",
-    "message-id",
-    "in-reply-to",
-    "references",
-    "mime-version",
-    "content-type",
-    "content-transfer-encoding",
-  ]);
+  // so the explicit JMAP fields win. A name given twice is written twice.
   for (const h of create.headers ?? []) {
-    if (!h?.name) continue;
-    if (reserved.has(h.name.toLowerCase())) continue;
-    root.setHeader(h.name, h.value ?? "");
+    const name = h?.name?.trim() ?? "";
+    if (!name || isReservedHeader(name)) continue;
+    root.addHeader(name, foldLongRuns(h.value ?? ""));
   }
 
   // MimeNode drops Bcc from the output by default. Keep it: the stored draft
@@ -623,6 +743,7 @@ export async function buildRfc822(
       else resolve(message);
     });
   });
-  verifyAddressHeaders(message, addresses);
-  return message;
+  const full = draftHeaders.length ? Buffer.concat([Buffer.from(draftHeaders.join("")), message]) : message;
+  verifyAddressHeaders(full, addresses);
+  return full;
 }

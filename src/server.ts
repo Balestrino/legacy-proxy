@@ -15,7 +15,7 @@ import { Store } from "./state/store.js";
 import { ImapPool } from "./imap/pool.js";
 import { emailDomain, resolveLoginProvider, resolveProvider, type LoginProvider } from "./auth/providers.js";
 import { ProviderDiscovery, storedDiscoveredProvider } from "./auth/discovery.js";
-import { sealCredentials, openCredentials, sealPlace, type Credentials } from "./auth/credentials.js";
+import { sealCredentials, openCredentials, openAccountCredentials, sealPlace, type Credentials } from "./auth/credentials.js";
 import {
   credentialTag,
   generationValid,
@@ -25,7 +25,10 @@ import {
   verifySession,
   type SessionToken,
 } from "./auth/session.js";
-import { buildSession } from "./jmap/session.js";
+import { blobCacheLimits, configureBlobCache } from "./jmap/blobs.js";
+import { buildSession, sessionState } from "./jmap/session.js";
+import { knownSieveCapabilities, sieveCapabilities } from "./sieve/capabilities.js";
+import { fetchScriptBlob, scriptNameFromBlobId } from "./jmap/methods/sieve.js";
 import { KNOWN_CAPABILITIES } from "./jmap/capabilities.js";
 import { dispatch, isRequestEnvelope, NOT_REQUEST_PROBLEM } from "./jmap/router.js";
 import { makeLegacyMethods } from "./backends/legacy.js";
@@ -34,8 +37,11 @@ import { imapErrorDetails, isCredentialRefusal, openImap } from "./imap/client.j
 import { LoginLimiter } from "./auth/loginLimit.js";
 import { StoredPasswordChecks, type CheckAttemptResult } from "./auth/storedCheck.js";
 import { BasicLoginCache } from "./auth/basicCache.js";
+import { LOGIN_GRANT_HEADER, LoginGrants } from "./auth/loginGrant.js";
 import { PushDispatcher } from "./push/dispatcher.js";
 import { PushIdleManager } from "./push/idle.js";
+import { CalendarWatcher } from "./push/calendar-watch.js";
+import { calendarEventState, calendarsAvailable, isKnownEventState, lastServedEventState } from "./jmap/methods/calendars.js";
 
 import { loadGmailConfig } from "./gmail/config.js";
 import { GmailStore } from "./gmail/store.js";
@@ -52,6 +58,7 @@ openOrExit(() => {
   if (gmailConfig) GmailStore.verifyVaultKey(cfg.dataDir, cfg.vaultKey);
 });
 const store = openOrExit(() => new Store(cfg.dataDir, cfg.vaultKey));
+configureBlobCache(cfg.blobCache);
 // Mail servers of email domains providers.json does not list, when DISCOVERY
 // is set. Those a login proved were kept in the database and serve their
 // accounts again after a restart.
@@ -110,6 +117,25 @@ void idleManager.sync().catch((err) =>
   log.warn({ err: (err as Error).message }, "idle: initial sync failed"),
 );
 
+// Calendar changes made elsewhere reach open event streams by polling; see
+// push/calendar-watch.ts. CALDAV_POLL_SECONDS sets the interval.
+const calendarWatcher = new CalendarWatcher({
+  intervalMs: cfg.caldavPollSeconds * 1000,
+  accounts: () => hub.accountIds(),
+  accountById: (id) => store.getAccountById(id),
+  stateOf: async (account) => {
+    const provider = resolveProvider(cfg, account.kind);
+    if (!calendarsAvailable(provider)) return null;
+    const creds = await openAccountCredentials(cfg.vaultKey, account);
+    const state = await calendarEventState({ account, provider, creds });
+    return isKnownEventState(state) ? state : null;
+  },
+  served: lastServedEventState,
+  publish: (account, state) =>
+    hub.publish(account, { "@type": "StateChange", changed: { [String(account.id)]: { CalendarEvent: state } } }),
+});
+calendarWatcher.start();
+
 const app = Fastify({
   loggerInstance: log,
   bodyLimit: cfg.limits.maxSizeRequest,
@@ -135,6 +161,29 @@ await app.register(compress, { global: true, threshold: 1024 });
 // Failed logins by callers without a session are counted before anything
 // reaches the mail server (see auth/loginLimit.ts).
 const logins = new LoginLimiter();
+
+// With LOGIN_GRANT_SECRET set, an address without an account here signs in
+// only with a grant from the operator's webmail (auth/loginGrant.ts).
+const grants = cfg.loginGrantSecret ? new LoginGrants(cfg.loginGrantSecret, cfg.publicUrl) : null;
+
+/**
+ * True after logging it when the login of `username` is refused for want of
+ * a grant: a new address without a valid one. Runs before the provider is
+ * looked up, so a refused caller reaches no mail server and no discovery.
+ */
+function grantMissing(headers: Record<string, string | string[] | undefined>, username: string): boolean {
+  if (!grants || store.hasAccountForUsername(username)) return false;
+  const check = grants.check(headers[LOGIN_GRANT_HEADER], username);
+  if (!check.ok) {
+    log.warn(
+      { reason: check.reason },
+      "login refused: an address without an account needs a login grant from the operator's webmail (LOGIN_GRANT_SECRET)",
+    );
+    return true;
+  }
+  log.info({ username, grantedTo: check.claims.pri || null }, "new account admitted with a login grant");
+  return false;
+}
 
 const gmailStore = gmailConfig ? openOrExit(() => new GmailStore(cfg.dataDir, cfg.vaultKey)) : null;
 // Operational counters only (no addresses, subjects or bodies): pending/uncertain sends are the ones to watch.
@@ -262,6 +311,10 @@ app.post("/api/login", async (req, reply) => {
 
   const gate = await logins.begin(req.ip, body.username);
   if (!gate.ok) return sendLimited(reply, gate);
+  if (grantMissing(req.headers, body.username)) {
+    gate.finish("refused");
+    return reply.code(401).send({ error: "auth failed" });
+  }
   const found = await loginProvider(body.username, body.provider);
   if (!found) {
     // Like a refused password: a caller can't probe domains without limit.
@@ -559,16 +612,22 @@ function send401(req: { headers: Record<string, string | string[] | undefined> }
   return reply.code(401).send({ error: "unauthorized" });
 }
 
+function providerOf(account: AccountRow): ProviderConfig | undefined {
+  try {
+    return resolveProvider(cfg, account.kind);
+  } catch {
+    return undefined;
+  }
+}
+
+// The RFC 9661 capability carries what the ManageSieve server announced. It
+// is read in the background and kept per server: a session goes out without
+// the capability rather than wait for a server that does not answer.
 app.get("/jmap/session", async (req, reply) => {
   const account = await requireAccount(req, reply);
   if (!account) return reply;
-  let provider;
-  try {
-    provider = resolveProvider(cfg, account.kind);
-  } catch {
-    provider = undefined;
-  }
-  return buildSession(cfg, account, provider);
+  const provider = providerOf(account);
+  return buildSession(cfg, account, provider, await sieveCapabilities(provider));
 });
 
 // `/jmap` requests being answered, per account.
@@ -606,12 +665,13 @@ app.post("/jmap", async (req, reply) => {
   if (reply.raw.destroyed) slot.abandon();
   else reply.raw.once("close", () => slot.abandon());
   try {
+    const provider = providerOf(account);
     const out = await dispatch(env, {
       methods: makeLegacyMethods({ cfg, pool, store, account, dispatcher }),
       maxCallsInRequest: cfg.limits.maxCallsInRequest,
       maxObjectsInGet: cfg.limits.maxObjectsInGet,
       maxObjectsInSet: cfg.limits.maxObjectsInSet,
-      sessionState: `s${account.id}`,
+      sessionState: sessionState(account, provider, knownSieveCapabilities(provider)),
     });
     if (process.env.JMAP_DEBUG === "1") {
       log.info(
@@ -628,13 +688,10 @@ app.post("/jmap", async (req, reply) => {
   }
 });
 
-// Blob cache bounds. Parts above the per-blob cap stream straight through
-// without being cached -- they are the ones streaming exists for, and holding
-// one in memory to write it to SQLite would undo that. The total cap keeps the
-// database file bounded; the TTL keeps a deleted message's parts from lingering.
-const BLOB_CACHE_MAX_BYTES = 2 * 1024 * 1024;
-const BLOB_CACHE_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
-const BLOB_CACHE_TTL_MS = 7 * 24 * 60 * 60_000;
+// Parts above this cap stream straight through without being cached -- they
+// are the ones streaming exists for, and holding one in memory to write it to
+// SQLite would undo that. Total cap and TTL are the BLOB_CACHE_* settings.
+const DOWNLOAD_CACHE_MAX_PART_BYTES = 2 * 1024 * 1024;
 
 app.get<{ Params: { accountId: string; blobId: string; type: string; name: string } }>(
   "/jmap/download/:accountId/:blobId/:type/:name",
@@ -653,6 +710,20 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
     // literal `%` into an error.
     const requestedType = req.params.type ?? "";
     const allowedType = /^[\w.+-]+\/[\w.+-]+$/.test(requestedType) ? requestedType : null;
+
+    // Sieve scripts (RFC 9661) are read from the server, which must still
+    // hold the body the blobId was given for.
+    if (scriptNameFromBlobId(store, account.id, req.params.blobId) !== null) {
+      const provider = resolveProvider(cfg, account.kind);
+      if (!provider.sieve) return reply.code(404).send({ error: "blob not found" });
+      const creds = await openAccountCredentials(cfg.vaultKey, account);
+      const body = await fetchScriptBlob({ account, provider, creds, store }, req.params.blobId);
+      if (body === null) return reply.code(404).send({ error: "blob not found" });
+      reply.header("Content-Type", allowedType ?? "application/sieve");
+      reply.header("Content-Disposition", `attachment; filename="${encodeURIComponent(req.params.name)}"`);
+      reply.header("X-Content-Type-Options", "nosniff");
+      return reply.send(body);
+    }
 
     // Uploaded blobs are served straight from SQLite. Email-backed blobs need
     // an IMAP fetch keyed by mailbox + UID + (optional) part id.
@@ -761,7 +832,7 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
         transform(chunk: Buffer, _enc, cb) {
           if (collected) {
             collectedBytes += chunk.length;
-            if (collectedBytes > BLOB_CACHE_MAX_BYTES) collected = null;
+            if (collectedBytes > DOWNLOAD_CACHE_MAX_PART_BYTES) collected = null;
             else collected.push(chunk);
           }
           cb(null, chunk);
@@ -787,9 +858,9 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
             accountId: account.id,
             ctype: contentType,
             body: Buffer.concat(collected),
-            ttlMs: BLOB_CACHE_TTL_MS,
+            ttlMs: blobCacheLimits().ttlMs,
           });
-          store.pruneBlobCache(BLOB_CACHE_MAX_TOTAL_BYTES);
+          store.pruneBlobCache(blobCacheLimits().maxTotalBytes);
         } catch (cacheErr) {
           // Caching is best-effort; a failure here must not fail the download.
           log.warn({ err: (cacheErr as Error).message }, "blob cache write failed");
@@ -1016,7 +1087,7 @@ async function authn(req: {
         }
         revalidations.set(known.accountId, inFlight + 1);
       }
-      running = basicLogin(username, password, tag, req.ip, !!known).finally(() => {
+      running = basicLogin(username, password, tag, req.ip, !!known, req.headers).finally(() => {
         basicLogins.delete(runningKey);
         if (!known) return;
         const left = (revalidations.get(known.accountId) ?? 1) - 1;
@@ -1038,6 +1109,7 @@ async function basicLogin(
   tag: string,
   ip: string,
   known: boolean,
+  headers: Record<string, string | string[] | undefined>,
 ): Promise<AuthOutcome> {
   if (bridgeSecretOffered(password)) return UNAUTHORIZED;
 
@@ -1045,6 +1117,10 @@ async function basicLogin(
 
   const gate = await logins.begin(ip, username, { known });
   if (!gate.ok) return gate;
+  if (grantMissing(headers, username)) {
+    gate.finish("refused");
+    return UNAUTHORIZED;
+  }
   const found = await loginProvider(username);
   if (!found) {
     gate.finish("refused");
@@ -1101,6 +1177,7 @@ const shutdown = async () => {
   log.info("shutting down");
   try {
     await app.close();
+    calendarWatcher.stop();
     await idleManager.closeAll();
     // Best-effort flush so the burst of changes a user just made still reaches
     // any connected SSE / push relay before we exit.

@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import type { EmailBodyPart } from "../mapping/structure.js";
 import { selectBodies } from "../mapping/structure.js";
 import { asAddresses, asDate, asMessageIds, asText, projectHeaderProp } from "../imap/headers.js";
@@ -137,6 +138,37 @@ export function parseBlob(id: string): [string, string | null] {
     throw new JmapError("notFound", "Invalid Gmail blob id");
   }
 }
+/**
+ * The charset of the bytes a part's blob serves.
+ *
+ * The full format hands a text part over already converted to UTF-8, while
+ * its Content-Type still names the charset the sender used, and the blob
+ * serves those bytes as they came. A client that decodes the blob with the
+ * declared charset would read the UTF-8 a second time. So a text part whose
+ * bytes are valid UTF-8 and read differently in the declared charset reports
+ * `utf-8`. Bytes that are not valid UTF-8 are in the declared charset, and
+ * plain ASCII reads the same in both, so those keep it. A part that comes
+ * through `attachments.get` has no bytes here and keeps it as well: checking
+ * would cost a Gmail call per part.
+ *
+ * Only `charset` changes. The part's `headers` stay as the message has them,
+ * so a converted part's Content-Type header still names the sender's charset;
+ * a client that takes the charset from there instead of `charset` reads the
+ * blob as before.
+ */
+function blobCharset(p: GmailPart, type: string, declared: string | null): string | null {
+  const data = p.body?.data;
+  if (declared === null || data === undefined || !type.startsWith("text/")) return declared;
+  const bytes = Buffer.from(data, "base64url");
+  if (!isUtf8(bytes)) return declared;
+  let text: string;
+  try {
+    text = new TextDecoder(declared).decode(bytes);
+  } catch {
+    return declared; // A label TextDecoder does not know.
+  }
+  return text === new TextDecoder().decode(bytes) ? declared : "utf-8";
+}
 export function partTree(message: GmailMessage): { root: EmailBodyPart; parts: Map<string, GmailPart> } {
   const parts = new Map<string, GmailPart>();
   function walk(p: GmailPart, fallback: string): EmailBodyPart {
@@ -146,7 +178,11 @@ export function partTree(message: GmailMessage): { root: EmailBodyPart; parts: M
     const type = (p.mimeType ?? "application/octet-stream").toLowerCase();
     const multipart = type.startsWith("multipart/");
     if (!multipart) parts.set(id, p);
-    const charset = /charset\s*=\s*"?([^";\s]+)/i.exec(header("content-type") ?? "")?.[1] ?? null;
+    const charset = blobCharset(
+      p,
+      type,
+      /charset\s*=\s*"?([^";\s]+)/i.exec(header("content-type") ?? "")?.[1] ?? null,
+    );
     return {
       partId: multipart ? null : id,
       blobId: multipart ? null : blobId(message.id, id),
@@ -178,6 +214,31 @@ export async function mapMessage(
   const headers = (message.payload?.headers ?? []).map((h) => ({ name: h.name, rawValue: h.value }));
   const { root, parts } = partTree(message);
   const bodies = selectBodies(root);
+  // Read as `metadata`, a message arrives without its MIME tree: no parts to
+  // look for attachments in. Its own Content-Type still says what kind of
+  // message it is - `multipart/mixed` is how a mail carries files, and a mail
+  // that is itself a PDF or an image is one. Wrong now and then (a list
+  // footer makes a plain mail "mixed"; a file tucked inside a
+  // `multipart/related` goes unseen), exact once the message is opened and
+  // read whole, and a third of the quota for every row until then.
+  if (
+    message.payload &&
+    message.payload.parts === undefined &&
+    message.payload.body?.data === undefined &&
+    message.payload.body?.attachmentId === undefined
+  ) {
+    const type = (
+      message.payload.headers?.find((h) => h.name.toLowerCase() === "content-type")?.value ??
+      message.payload.mimeType ??
+      ""
+    )
+      .split(";")[0]!
+      .trim()
+      .toLowerCase();
+    bodies.hasAttachment =
+      type === "multipart/mixed" ||
+      (type !== "" && !type.startsWith("multipart/") && !type.startsWith("text/"));
+  }
   const keywords: Record<string, true> = {};
   const labels = message.labelIds ?? [];
   if (!labels.includes("UNREAD")) keywords.$seen = true;
@@ -210,10 +271,17 @@ export async function mapMessage(
       let value: string;
       let isEncodingProblem = false;
       try {
-        value = new TextDecoder(charset, { fatal: true }).decode(bytes);
+        // The full format hands text parts over already converted to UTF-8,
+        // whatever charset the part's Content-Type still names. Decoding them
+        // with that charset would read the UTF-8 bytes a second time.
+        value = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       } catch {
-        value = bytes.toString("utf8");
-        isEncodingProblem = true;
+        try {
+          value = new TextDecoder(charset, { fatal: true }).decode(bytes);
+        } catch {
+          value = bytes.toString("utf8");
+          isEncodingProblem = true;
+        }
       }
       const utf8 = Buffer.from(value);
       const truncated = utf8.length > max;

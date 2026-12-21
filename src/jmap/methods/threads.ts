@@ -18,7 +18,7 @@ import { withMailbox } from "../../imap/client.js";
 import { fetchByUid } from "../../imap/uids.js";
 import { listMailboxes, liveMailboxStatus, type LiveMailboxStatus } from "./mailbox.js";
 import { parseHeaderBlock, computeThreadIdFromHeaders } from "../../imap/headers.js";
-import { THREAD_HEADER_FIELDS } from "../../imap/fetcher.js";
+import { THREAD_HEADER_FIELDS, dateMs } from "../../imap/fetcher.js";
 import { log } from "../../util/log.js";
 import { type ChangesResponse } from "./_shared.js";
 
@@ -118,7 +118,8 @@ function scanRow(
     uidvalidity,
     uid: msg.uid,
     threadId: tid,
-    internaldate: msg.internalDate ? new Date(msg.internalDate).getTime() : 0,
+    internaldate: dateMs(msg.internalDate) ?? 0,
+    headersRaw: Buffer.isBuffer(hb) ? hb : Buffer.from(hb), headersFull: false,
     gmMsgid: account.kind === "gmail" && msg.emailId ? String(msg.emailId) : null,
   };
 }
@@ -184,6 +185,45 @@ export async function scannedFolderUids(
   return uids.sort((a, b) => a - b);
 }
 
+// The thread index can catch up from new UIDs; it must not list every UID to
+// notice a small count drift.
+export const LARGE_MAILBOX_MESSAGES = 20_000;
+
+/** Whether a count mismatch should be repaired with `SEARCH ALL`. An empty folder still reconciles, without a search. */
+export function shouldReconcileUidsBySearch(exists: number, cachedCount: number): boolean {
+  if (cachedCount === exists) return false;
+  if (exists > LARGE_MAILBOX_MESSAGES) return false;
+  return true;
+}
+
+export interface IncrementalScanPlan {
+  ranges: Array<{ start: number; end: number | null }>;
+  uidnext: number;
+}
+
+/**
+ * How to catch a folder up. A large folder that already has a scan, and is
+ * more than 2,000 UIDs behind, fetches the newest 500 and the next 500 of the
+ * backlog. The saved uidnext moves only through the backlog, so a later scan
+ * continues into the hole. Expunged UIDs can still linger, because `SEARCH ALL`
+ * stays skipped on these folders.
+ */
+export function incrementalScan(
+  exists: number,
+  startUid: number,
+  uidNext: number,
+  hasPriorScan: boolean,
+): IncrementalScanPlan {
+  const capped = hasPriorScan && exists > LARGE_MAILBOX_MESSAGES && uidNext - startUid > 2_000;
+  if (!capped) return { ranges: [{ start: startUid, end: null }], uidnext: uidNext };
+  const tail = Math.max(startUid, uidNext - 500);
+  const uidnext = Math.min(uidNext, startUid + 500);
+  const ranges: IncrementalScanPlan["ranges"] = [{ start: startUid, end: uidnext - 1 }];
+  if (tail > uidnext - 1) ranges.push({ start: tail, end: null });
+  return { ranges, uidnext };
+}
+
+
 // Bring the email_cache rows for one folder up to date with the live mailbox.
 // Assumes the mailbox is already SELECTed on `client`.
 async function syncMailboxScan(
@@ -211,26 +251,32 @@ async function syncMailboxScan(
     store.purgeEmailCacheMailbox(account.id, mailboxId);
   }
 
-  if (exists > 0 && uidNext > startUid) {
-    const upserts: EmailCacheUpsert[] = [];
-    for await (const msg of client.fetch(
-      `${startUid}:*`,
-      scanQuery(account),
-      { uid: true },
-    )) {
-      // `${x}:*` returns the highest-UID message even when x exceeds it.
-      if (msg.uid == null || msg.uid < startUid) continue;
-      const row = scanRow(msg, account, mailboxId, uidvalidity);
-      if (row) upserts.push(row);
+  const hasPriorScan = scan != null && scan.uidvalidity === uidvalidity;
+  const plan = incrementalScan(exists, startUid, uidNext, hasPriorScan);
+  if (exists > 0) {
+    for (const range of plan.ranges) {
+      if (range.end != null && range.end < range.start) continue;
+      if (range.end == null && uidNext <= range.start) continue;
+      const spec = range.end == null ? `${range.start}:*` : `${range.start}:${range.end}`;
+      const upserts: EmailCacheUpsert[] = [];
+      for await (const msg of client.fetch(
+        spec,
+        scanQuery(account),
+        { uid: true },
+      )) {
+        if (msg.uid == null || msg.uid < range.start || (range.end != null && msg.uid > range.end)) continue;
+        const row = scanRow(msg, account, mailboxId, uidvalidity);
+        if (row) upserts.push(row);
+      }
+      store.upsertEmailCacheRows(upserts);
     }
-    store.upsertEmailCacheRows(upserts);
   }
 
   // Reconcile expunges (and self-heal any cache gaps): only when the row
   // count disagrees with EXISTS, ask the server for the live UID set.
   // Count first: the UID list of a large folder is only worth loading when
   // there is something to reconcile.
-  if (store.countEmailCacheRows(account.id, mailboxId) !== exists) {
+  if (shouldReconcileUidsBySearch(exists, store.countEmailCacheRows(account.id, mailboxId))) {
     const cachedUids = store.getEmailCacheUids(account.id, mailboxId);
     const searchResult = exists > 0 ? await client.search({ all: true }, { uid: true }) : [];
     const live = new Set(Array.isArray(searchResult) ? (searchResult as number[]) : []);
@@ -256,7 +302,7 @@ async function syncMailboxScan(
     account_id: account.id,
     mailbox_id: mailboxId,
     uidvalidity,
-    uidnext: uidNext,
+    uidnext: plan.uidnext,
     messages: exists,
     scanned_at: Date.now(),
   });
@@ -324,7 +370,7 @@ async function scanThreadMailboxes(
       // Flags are mutable and not in the scan, so a flags build still reads them.
       const live = liveMailboxStatus(ctx.account.id, row.name);
       const statusKey = `${ctx.account.id}:${mailboxIdx}`;
-      if (!wantFlags && live && scan && (sameAsLastScan(live, scan) || sameStatus(live, statusAtScan.get(statusKey)))) continue;
+      if (!wantFlags && live && scan && (sameAsLastScan(live, scan) || (scan.uidnext >= live.uidNext && sameStatus(live, statusAtScan.get(statusKey))))) continue;
       try {
         await withMailbox(client, row.name, async () => {
           await syncMailboxScan(client, ctx.account, mailboxIdx, ctx.store);
@@ -349,7 +395,7 @@ async function scanThreadMailboxes(
           }
         });
         // The folder is up to date as of this LIST, or later.
-        if (live) statusAtScan.set(statusKey, live);
+        if (live && ctx.store.getMailboxScan(ctx.account.id, mailboxIdx)?.uidnext === live.uidNext) statusAtScan.set(statusKey, live);
       } catch (e) {
         // Skip folders we can't open; the index just won't include them.
         log.warn(
@@ -539,6 +585,20 @@ function refreshThreadScanInBackground(ctx: ThreadCtx): void {
   });
 }
 
+function accountHasBeenScanned(ctx: ThreadCtx): boolean {
+  const missing = ctx.store
+    .prep(
+      `SELECT COUNT(*) AS n FROM mailbox m
+       LEFT JOIN mailbox_scan s ON s.account_id = m.account_id AND s.mailbox_id = m.id
+       WHERE m.account_id = ? AND m.total > 0 AND s.mailbox_id IS NULL`,
+    )
+    .get(ctx.account.id) as { n: number };
+  const scans = ctx.store
+    .prep(`SELECT COUNT(*) AS n FROM mailbox_scan WHERE account_id = ?`)
+    .get(ctx.account.id) as { n: number };
+  return scans.n > 0 && missing.n === 0;
+}
+
 export async function threadGet(
   args: ThreadGetArgs,
   ctx: ThreadCtx,
@@ -549,8 +609,11 @@ export async function threadGet(
   const notFound: string[] = [];
   const ids = args.ids ?? [];
   const gmail = ctx.account.kind === "gmail";
-  if (ids.length > 0 && !gmail) await refreshThreadScan(ctx, false);
   let byThread = readThreadMembers(ctx, ids);
+  if (ids.length > 0 && !gmail && (!accountHasBeenScanned(ctx) || ids.some(id => !byThread.has(id)))) {
+    await refreshThreadScan(ctx, false);
+    byThread = readThreadMembers(ctx, ids);
+  }
   if (gmail && ids.length > 0) {
     // Email/get caches the current message. A known conversation can open
     // while its cross-folder membership catches up on the bulk connection.
